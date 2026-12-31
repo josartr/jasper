@@ -88,10 +88,21 @@ class TrainingPipelineTests(unittest.TestCase):
             self.assertEqual(used_tools, valid_tools)
 
         cases = load_cases(TRAINING_DIR / "evaluation_cases.jsonl")
-        self.assertGreaterEqual(len(cases), 18)
-        for case in cases:
-            if case.get("expected_tool"):
-                self.assertIn(case["expected_tool"], valid_tools)
+        self.assertGreaterEqual(len(cases), 30)
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = build_default_registry(Path(tmp))
+            for case in cases:
+                if case.get("expected_tool"):
+                    self.assertIn(case["expected_tool"], valid_tools)
+                    smart_names = {
+                        s["function"]["name"]
+                        for s in reg.select_tools_for_query(case["prompt"], mode="smart")
+                    }
+                    self.assertIn(
+                        case["expected_tool"],
+                        smart_names,
+                        f"El caso '{case['id']}' no activa '{case['expected_tool']}' bajo tool_selection='smart'",
+                    )
 
     def test_score_case_checks_tools_and_fillers(self) -> None:
         case = {"id": "t1", "expected_tool": "estado_sistema", "required_args": []}
@@ -103,11 +114,34 @@ class TrainingPipelineTests(unittest.TestCase):
         self.assertFalse(bad["checks"]["no_filler"])
         self.assertFalse(bad["checks"]["expected_tool"])
 
+        req_any_case = {
+            "id": "r1",
+            "expected_tool": "gestionar_recordatorio",
+            "required_args": ["accion", "titulo"],
+            "required_args_any": ["en_minutos", "fecha_iso"],
+        }
+        ok_rel = score_case(
+            req_any_case,
+            "Programado.",
+            [{"function": {"name": "gestionar_recordatorio", "arguments": {"accion": "crear", "titulo": "Build", "en_minutos": 45}}}],
+        )
+        self.assertTrue(ok_rel["passed"])
+        bad_rel = score_case(
+            req_any_case,
+            "Programado.",
+            [{"function": {"name": "gestionar_recordatorio", "arguments": {"accion": "crear", "titulo": "Build"}}}],
+        )
+        self.assertFalse(bad_rel["passed"])
+        self.assertFalse(bad_rel["checks"]["required_args_any"])
+
     def test_colab_notebook_valid_json_structure(self) -> None:
         nb_path = TRAINING_DIR / "jasper_qlora_colab.ipynb"
-        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        raw = nb_path.read_text(encoding="utf-8")
+        nb = json.loads(raw)
         self.assertEqual(nb["nbformat"], 4)
-        self.assertGreaterEqual(len(nb["cells"]), 6)
+        self.assertGreaterEqual(len(nb["cells"]), 7)
+        for token in ("MODEL_SIZE", "GPU_PRESET", "SAVE_TO_DRIVE", "unsloth_zoo", "--use-rslora"):
+            self.assertIn(token, raw)
 
     def test_dpo_seed_contains_no_fillers_in_chosen(self) -> None:
         lines = (TRAINING_DIR / "dpo_seed.jsonl").read_text(encoding="utf-8").splitlines()
@@ -167,6 +201,66 @@ class TrainingPipelineTests(unittest.TestCase):
             self.assertEqual(report["summary"]["m2"]["passed"], 2)
             self.assertEqual(report["summary"]["m2"]["errors"], 0)
             self.assertIn("error", report["cases"][1]["models"]["m1"])
+
+    def test_train_qlora_presets_model_size_and_rslora(self) -> None:
+        from training.train_qlora import MODEL_PRESETS, detect_gpu_preset, resolve_training_args
+
+        self.assertEqual(detect_gpu_preset(15.0, "Tesla T4"), "t4")
+        self.assertEqual(detect_gpu_preset(22.5, "NVIDIA L4"), "l4")
+        self.assertEqual(detect_gpu_preset(40.0, "NVIDIA A100-SXM4-40GB"), "a100")
+
+        t4_args = resolve_training_args(["--mode", "sft", "--preset", "t4"])
+        self.assertEqual(t4_args.max_seq_len, 3072)
+        self.assertEqual(t4_args.lora_r, 32)
+        self.assertTrue(t4_args.use_rslora)
+        self.assertEqual(t4_args.base_model, MODEL_PRESETS["8b"])
+
+        override_args = resolve_training_args(
+            ["--mode", "sft", "--preset", "a100", "--lora-r", "16", "--model-size", "4b", "--no-rslora"]
+        )
+        self.assertEqual(override_args.lora_r, 16)
+        self.assertEqual(override_args.batch_size, 4)
+        self.assertEqual(override_args.base_model, MODEL_PRESETS["4b"])
+        self.assertFalse(override_args.use_rslora)
+
+    def test_evaluate_models_warmup_smart_tools_and_categories(self) -> None:
+        events: list[str] = []
+        tool_counts: list[int] = []
+
+        class _WarmEvalClient:
+            def warmup_model(self, model_name: str, keep_alive: str = "15m") -> bool:
+                events.append(f"warmup:{model_name}")
+                return True
+
+            def chat(self, *, model: str, messages, tools=None, options=None, keep_alive="15m", think=None):
+                events.append(f"chat:{model}")
+                if tools is not None:
+                    tool_counts.append(len(tools))
+                return OllamaResponse(
+                    content="Nominal.",
+                    tool_calls=[{"function": {"name": "diagnostico_red", "arguments": {}}}] if tools else [],
+                    eval_count=2,
+                )
+
+        cases = [
+            {"id": "n1", "category": "tool_call", "prompt": "revisa los puertos en red", "expected_tool": "diagnostico_red"},
+            {"id": "v1", "category": "voice", "prompt": "estado", "max_chars": 80},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            report = evaluate_models(
+                cases,
+                ["jasper-qwen3-vl"],
+                Path(tmp) / "eval_v3.json",
+                client=_WarmEvalClient(),  # type: ignore[arg-type]
+                warmup=True,
+                tool_selection="smart",
+            )
+            self.assertEqual(events, ["warmup:jasper-qwen3-vl", "chat:jasper-qwen3-vl", "chat:jasper-qwen3-vl"])
+            self.assertTrue(tool_counts and tool_counts[0] < 20)
+            self.assertEqual(report["summary"]["jasper-qwen3-vl"]["by_category"]["tool_call"]["passed"], 1)
+            self.assertEqual(report["summary"]["jasper-qwen3-vl"]["by_category"]["voice"]["passed"], 1)
+            self.assertTrue(report["options"]["warmup"])
+            self.assertEqual(report["options"]["tool_selection"], "smart")
 
 
 if __name__ == "__main__":

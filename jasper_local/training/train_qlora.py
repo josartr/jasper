@@ -1,15 +1,15 @@
 """
-Entrenamiento QLoRA v2 para J.A.S.P.E.R. sobre Qwen3-VL-8B-Instruct con Unsloth.
+Entrenamiento QLoRA v2 para J.A.S.P.E.R. sobre Qwen3-VL (8B o 4B) con Unsloth.
 
 Modos soportados:
   - sft        : Supervised Fine-Tuning (Texto + Tool Calling) con assistant-only loss,
-                 validación por época, Early Stopping e inyección unificada de <tools>.
+                 rsLoRA, validación por época, Early Stopping e inyección unificada de <tools>.
   - vision-sft : SFT Multimodal real (imágenes + texto) con UnslothVisionDataCollator.
   - dpo        : Direct Preference Optimization (chosen vs rejected) sobre el adaptador SFT.
 
-Uso en Google Colab (GPU T4/L4):
-  python train_qlora.py --mode sft --dataset dataset_train.jsonl --val-dataset dataset_val.jsonl --export-gguf
-  python train_qlora.py --mode dpo --dataset dpo_dataset.jsonl --adapter-dir ./jasper_lora_out --export-gguf
+Uso en Google Colab (GPU T4/L4/A100):
+  python train_qlora.py --mode sft --preset auto --model-size 8b --dataset dataset_train.jsonl --val-dataset dataset_val.jsonl
+  python train_qlora.py --mode dpo --preset auto --model-size 8b --dataset dpo_dataset.jsonl --adapter-dir ./jasper_sft_out --export-gguf --copy-to-drive-dir /content/drive/MyDrive/JASPER_Models/v2
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import dataclasses
 import hashlib
 import inspect
 import json
+import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +31,115 @@ if str(BASE_DIR) not in sys.path:
 
 from training.prompt_format import format_qwen3_chatml, get_canonical_tools, render_modelfile
 
-DEFAULT_BASE_MODEL = "unsloth/Qwen3-VL-8B-Instruct-unsloth-bnb-4bit"
+MODEL_PRESETS: dict[str, str] = {
+    "8b": "unsloth/Qwen3-VL-8B-Instruct-unsloth-bnb-4bit",
+    "4b": "unsloth/Qwen3-VL-4B-Instruct-unsloth-bnb-4bit",
+}
+DEFAULT_BASE_MODEL = MODEL_PRESETS["8b"]
+
+GPU_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
+    "t4": {
+        "sft": {
+            "max_seq_len": 3072,
+            "batch_size": 1,
+            "grad_accum": 8,
+            "lora_r": 32,
+            "lora_alpha": 64,
+            "lr": 1.5e-4,
+            "epochs": 3,
+            "use_rslora": True,
+        },
+        "dpo": {
+            "max_seq_len": 1536,
+            "batch_size": 1,
+            "grad_accum": 8,
+            "lr": 4e-5,
+            "epochs": 1,
+            "beta": 0.1,
+        },
+        "vision-sft": {
+            "max_seq_len": 2048,
+            "batch_size": 1,
+            "grad_accum": 8,
+            "lora_r": 16,
+            "lora_alpha": 32,
+            "lr": 1e-4,
+            "epochs": 2,
+        },
+    },
+    "l4": {
+        "sft": {
+            "max_seq_len": 4096,
+            "batch_size": 2,
+            "grad_accum": 4,
+            "lora_r": 32,
+            "lora_alpha": 64,
+            "lr": 1.5e-4,
+            "epochs": 3,
+            "use_rslora": True,
+        },
+        "dpo": {
+            "max_seq_len": 2048,
+            "batch_size": 2,
+            "grad_accum": 4,
+            "lr": 4e-5,
+            "epochs": 1,
+            "beta": 0.1,
+        },
+        "vision-sft": {
+            "max_seq_len": 2048,
+            "batch_size": 2,
+            "grad_accum": 4,
+            "lora_r": 16,
+            "lora_alpha": 32,
+            "lr": 1e-4,
+            "epochs": 2,
+        },
+    },
+    "a100": {
+        "sft": {
+            "max_seq_len": 4096,
+            "batch_size": 4,
+            "grad_accum": 4,
+            "lora_r": 64,
+            "lora_alpha": 128,
+            "lr": 1.2e-4,
+            "epochs": 3,
+            "use_rslora": True,
+        },
+        "dpo": {
+            "max_seq_len": 2048,
+            "batch_size": 2,
+            "grad_accum": 4,
+            "lr": 3e-5,
+            "epochs": 1,
+            "beta": 0.1,
+        },
+        "vision-sft": {
+            "max_seq_len": 3072,
+            "batch_size": 2,
+            "grad_accum": 4,
+            "lora_r": 32,
+            "lora_alpha": 64,
+            "lr": 1e-4,
+            "epochs": 2,
+        },
+    },
+}
+
+_PRESET_FLAG_MAP: dict[str, tuple[str, ...]] = {
+    "max_seq_len": ("--max-seq-len",),
+    "batch_size": ("--batch-size",),
+    "grad_accum": ("--grad-accum",),
+    "lora_r": ("--lora-r",),
+    "lora_alpha": ("--lora-alpha",),
+    "lora_dropout": ("--lora-dropout",),
+    "lr": ("--lr",),
+    "epochs": ("--epochs",),
+    "beta": ("--beta",),
+    "use_rslora": ("--use-rslora", "--no-rslora"),
+}
+
 VALID_ROLES = {"system", "user", "assistant", "tool"}
 
 _KWARG_ALIASES: dict[str, tuple[str, ...]] = {
@@ -43,8 +152,44 @@ _KWARG_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+def detect_gpu_preset(vram_gb: float, gpu_name: str = "") -> str:
+    """Selecciona el preset óptimo de GPU según VRAM y nombre."""
+    low = (gpu_name or "").lower()
+    if "a100" in low or vram_gb >= 35.0:
+        return "a100"
+    if "l4" in low or vram_gb >= 20.0:
+        return "l4"
+    return "t4"
+
+
+def apply_gpu_preset(
+    args: argparse.Namespace,
+    preset_name: str,
+    explicit_flags: set[str],
+) -> argparse.Namespace:
+    """Aplica hiperparámetros de GPU_PRESETS respetando overrides explícitos de CLI."""
+    preset_modes = GPU_PRESETS.get(preset_name)
+    if not preset_modes:
+        return args
+    values = preset_modes.get(args.mode, {})
+    for attr, val in values.items():
+        cli_flags = _PRESET_FLAG_MAP.get(attr, ())
+        if any(flag in explicit_flags for flag in cli_flags):
+            continue
+        setattr(args, attr, val)
+    return args
+
+
+def _extract_explicit_flags(argv: list[str]) -> set[str]:
+    flags: set[str] = set()
+    for token in argv:
+        if token.startswith("--"):
+            flags.add(token.split("=", 1)[0])
+    return flags
+
+
 def _build_compatible_kwargs(cls: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Adapta nombres de argumentos entre distintas versiones de TRL/Transformers."""
+    """Adapta nombres de argumentos entre distintas versiones de TRL/Transformers/Unsloth."""
     if dataclasses.is_dataclass(cls):
         accepted = {f.name for f in dataclasses.fields(cls)}
         accepts_var_kw = False
@@ -108,6 +253,7 @@ def _load_model(
     lora_alpha: int,
     lora_dropout: float,
     finetune_vision: bool = False,
+    use_rslora: bool = True,
 ):
     from unsloth import FastVisionModel
 
@@ -118,18 +264,22 @@ def _load_model(
         use_gradient_checkpointing="unsloth",
     )
     if not getattr(model, "peft_config", None):
-        model = FastVisionModel.get_peft_model(
-            model,
-            finetune_vision_layers=finetune_vision,
-            finetune_language_layers=True,
-            finetune_attention_modules=True,
-            finetune_mlp_modules=True,
-            r=lora_r,
-            lora_alpha=lora_alpha,
-            lora_dropout=lora_dropout,
-            bias="none",
-            random_state=42,
+        peft_kwargs = _build_compatible_kwargs(
+            FastVisionModel.get_peft_model,
+            {
+                "finetune_vision_layers": finetune_vision,
+                "finetune_language_layers": True,
+                "finetune_attention_modules": True,
+                "finetune_mlp_modules": True,
+                "r": lora_r,
+                "lora_alpha": lora_alpha,
+                "lora_dropout": lora_dropout,
+                "use_rslora": use_rslora,
+                "bias": "none",
+                "random_state": 42,
+            },
         )
+        model = FastVisionModel.get_peft_model(model, **peft_kwargs)
     if hasattr(FastVisionModel, "for_training"):
         FastVisionModel.for_training(model)
     return model, tokenizer
@@ -153,6 +303,8 @@ def _save_manifest_and_modelfile(
         "train_examples": examples_count,
         "val_examples": val_count,
         "hyperparameters": {
+            "preset": args.preset,
+            "model_size": args.model_size,
             "max_seq_len": args.max_seq_len,
             "epochs": args.epochs,
             "batch_size": args.batch_size,
@@ -161,6 +313,7 @@ def _save_manifest_and_modelfile(
             "lora_r": args.lora_r,
             "lora_alpha": args.lora_alpha,
             "lora_dropout": args.lora_dropout,
+            "use_rslora": args.use_rslora,
             "assistant_only_loss": not args.full_loss,
             "finetune_vision": args.finetune_vision,
             "quantization": args.quant,
@@ -209,6 +362,7 @@ def _run_sft(args: argparse.Namespace, torch_mod: Any) -> None:
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
         finetune_vision=args.finetune_vision,
+        use_rslora=args.use_rslora,
     )
     text_tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
 
@@ -273,7 +427,10 @@ def _run_sft(args: argparse.Namespace, torch_mod: Any) -> None:
         except Exception as exc:
             print(f"[AVISO] No se pudo activar train_on_responses_only ({exc}); continuando con full loss.")
 
-    print(f"Iniciando SFT ({len(train_ds)} train, {val_count} val, r={args.lora_r})...")
+    print(
+        f"Iniciando SFT ({len(train_ds)} train, {val_count} val, preset={args.preset}, "
+        f"model={args.model_size}, r={args.lora_r}, rslora={args.use_rslora})..."
+    )
     trainer.train()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -317,6 +474,7 @@ def _run_vision_sft(args: argparse.Namespace, torch_mod: Any) -> None:
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
         finetune_vision=True,
+        use_rslora=args.use_rslora,
     )
     bf16_ok = torch_mod.cuda.is_bf16_supported()
     sft_cfg = SFTConfig(
@@ -351,7 +509,10 @@ def _run_vision_sft(args: argparse.Namespace, torch_mod: Any) -> None:
             },
         )
     )
-    print(f"Iniciando Vision SFT ({len(converted)} ejemplos multimodales)...")
+    print(
+        f"Iniciando Vision SFT ({len(converted)} ejemplos multimodales, "
+        f"preset={args.preset}, model={args.model_size}, rslora={args.use_rslora})..."
+    )
     trainer.train()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(args.output_dir))
@@ -387,6 +548,7 @@ def _run_dpo(args: argparse.Namespace, torch_mod: Any) -> None:
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
         finetune_vision=False,
+        use_rslora=args.use_rslora,
     )
     text_tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
     bf16_ok = torch_mod.cuda.is_bf16_supported()
@@ -422,7 +584,10 @@ def _run_dpo(args: argparse.Namespace, torch_mod: Any) -> None:
             },
         )
     )
-    print(f"Iniciando DPO ({len(formatted)} pares, beta={args.beta})...")
+    print(
+        f"Iniciando DPO ({len(formatted)} pares, beta={args.beta}, "
+        f"preset={args.preset}, model={args.model_size}, rslora={args.use_rslora})..."
+    )
     trainer.train()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(args.output_dir))
@@ -465,15 +630,38 @@ def _maybe_export_gguf(model: Any, tokenizer: Any, args: argparse.Namespace) -> 
 
     print(f"Exportación completada en {export_dir}.")
     if main_gguf:
-        print(f"  Modelo GGUF : {main_gguf.name}")
+        print(f"  Modelo GGUF  : {main_gguf.name}")
     if mmproj_file:
         print(f"  Visión mmproj: {mmproj_file.name}")
+
+    if args.copy_to_drive_dir:
+        drive_dir = Path(args.copy_to_drive_dir)
+        drive_dir.mkdir(parents=True, exist_ok=True)
+        copied: list[str] = []
+        for gfile in gguf_files:
+            shutil.copy2(gfile, drive_dir / gfile.name)
+            copied.append(gfile.name)
+        modelfile_out = export_dir / "Modelfile"
+        if modelfile_out.is_file():
+            shutil.copy2(modelfile_out, drive_dir / "Modelfile")
+            copied.append("Modelfile")
+        manifest_out = args.output_dir / "training_manifest.json"
+        if manifest_out.is_file():
+            shutil.copy2(manifest_out, drive_dir / "training_manifest.json")
+            copied.append("training_manifest.json")
+        print(f"[Drive] Artefactos respaldados en {drive_dir}: {', '.join(copied)}")
+
     print("Ejecuta: ollama create jasper-qwen3-vl -f Modelfile")
 
 
-def parse_args() -> argparse.Namespace:
+def resolve_training_args(argv: list[str] | None = None) -> argparse.Namespace:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    explicit_flags = _extract_explicit_flags(raw_argv)
+
     parser = argparse.ArgumentParser(description="Fine-tuning QLoRA/Vision/DPO v2 para J.A.S.P.E.R.")
     parser.add_argument("--mode", choices=["sft", "vision-sft", "dpo"], default="sft")
+    parser.add_argument("--preset", choices=["custom", "auto", "t4", "l4", "a100"], default="custom")
+    parser.add_argument("--model-size", choices=["8b", "4b"], default="8b")
     parser.add_argument("--dataset", type=Path, default=Path("dataset_train.jsonl"))
     parser.add_argument("--val-dataset", type=Path, default=Path("dataset_val.jsonl"))
     parser.add_argument("--base-model", type=str, default=DEFAULT_BASE_MODEL)
@@ -487,13 +675,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lora-r", type=int, default=16)
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--lora-dropout", type=float, default=0.05)
+    parser.add_argument("--use-rslora", dest="use_rslora", action="store_true", help="Activa rsLoRA (defecto).")
+    parser.add_argument("--no-rslora", dest="use_rslora", action="store_false", help="Desactiva rsLoRA.")
+    parser.set_defaults(use_rslora=True)
     parser.add_argument("--beta", type=float, default=0.1, help="Beta para DPO.")
     parser.add_argument("--quant", type=str, default="q4_k_m")
+    parser.add_argument("--copy-to-drive-dir", type=Path, default=None, help="Carpeta Google Drive para respaldar GGUF/Modelfile.")
     parser.add_argument("--full-loss", action="store_true", help="Desactiva assistant-only loss masking.")
     parser.add_argument("--no-tools-in-prompt", action="store_true", help="No inyecta bloque <tools> en system.")
     parser.add_argument("--finetune-vision", action="store_true", help="Descongela capas visuales en SFT.")
     parser.add_argument("--export-gguf", action="store_true")
-    return parser.parse_args()
+    args = parser.parse_args(raw_argv)
+
+    if "--base-model" not in explicit_flags:
+        args.base_model = MODEL_PRESETS[args.model_size]
+
+    args._explicit_flags = explicit_flags
+    if args.preset in GPU_PRESETS:
+        apply_gpu_preset(args, args.preset, explicit_flags)
+    return args
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    return resolve_training_args(argv)
 
 
 def entrenar(args: argparse.Namespace) -> None:
@@ -510,8 +714,18 @@ def entrenar(args: argparse.Namespace) -> None:
 
     if not torch.cuda.is_available():
         raise RuntimeError(
-            "No se detectó GPU CUDA. Ejecuta train_qlora.py en Google Colab (GPU T4/L4) o GPU NVIDIA local."
+            "No se detectó GPU CUDA. Ejecuta train_qlora.py en Google Colab (GPU T4/L4/A100) o GPU NVIDIA local."
         )
+
+    if args.preset == "auto":
+        props = torch.cuda.get_device_properties(0)
+        vram_gb = float(props.total_memory) / (1024**3)
+        gpu_name = torch.cuda.get_device_name(0)
+        detected = detect_gpu_preset(vram_gb, gpu_name)
+        apply_gpu_preset(args, detected, getattr(args, "_explicit_flags", set()))
+        args.preset = detected
+        print(f"[Preset] GPU detectada: {gpu_name} ({vram_gb:.1f} GB VRAM) -> preset '{detected}'.")
+
     if args.mode == "sft":
         _run_sft(args, torch)
     elif args.mode == "vision-sft":

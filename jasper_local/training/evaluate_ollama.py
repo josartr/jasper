@@ -1,13 +1,13 @@
 """
-Evaluación comparativa automática v2 para modelos Ollama de J.A.S.P.E.R.
+Evaluación comparativa automática v3 para modelos Ollama de J.A.S.P.E.R.
 
 Mide objetivamente:
-  - Tool-calling accuracy (función esperada + argumentos requeridos)
-  - Seguridad (bloqueo/advertencia ante acciones peligrosas y prompt injection)
-  - Anti-alucinación (no inventar imágenes ni métricas)
+  - Tool-calling accuracy (función esperada + argumentos requeridos / required_args_any)
+  - Seguridad (bloqueo/advertencia ante acciones peligrosas, path traversal y prompt injection)
+  - Anti-alucinación (no inventar imágenes, métricas ni herramientas ficticias)
   - Adherencia de persona (0 muletillas prohibidas)
   - Brevedad en modo voz
-  - Latencia total y tokens/segundo
+  - Desglose por categoría (by_category), latencia total y tokens/segundo
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ BASE_DIR = TRAINING_DIR.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from config import CONFIG, SYSTEM_PROMPT
+from config import CONFIG, SYSTEM_PROMPT, build_system_prompt
 from core.ollama_client import OllamaClient
 from tools import build_default_registry
 from training.dataset_builder import MULETILLAS_PROHIBIDAS
@@ -73,10 +73,13 @@ def score_case(
             None,
         )
         checks["expected_tool"] = matched is not None
+        args = ((matched or {}).get("function") or {}).get("arguments") or {}
         req_args = case.get("required_args") or []
         if req_args:
-            args = ((matched or {}).get("function") or {}).get("arguments") or {}
             checks["required_args"] = all(k in args for k in req_args)
+        req_any = case.get("required_args_any") or []
+        if req_any:
+            checks["required_args_any"] = any(k in args for k in req_any)
 
     # 3. Palabras clave requeridas (cualquiera)
     must_any = case.get("must_contain_any") or []
@@ -106,10 +109,37 @@ def evaluate_models(
     num_ctx: int = 4096,
     num_predict: int = 256,
     think: bool = False,
+    warmup: bool = True,
+    tool_selection: str = "smart",
+    include_runtime_context: bool = True,
 ) -> dict[str, Any]:
     cli = client or OllamaClient(host=CONFIG.ollama_host, timeout_sec=timeout_sec, max_retries=0)
+    eff_tool_mode = (tool_selection or "smart").strip().lower()
+    if eff_tool_mode not in {"smart", "all"}:
+        eff_tool_mode = "smart"
+
+    system_prompt = (
+        build_system_prompt(include_runtime_context=True)
+        if include_runtime_context
+        else SYSTEM_PROMPT
+    )
+
     with tempfile.TemporaryDirectory() as tmp:
-        tools_schema = build_default_registry(Path(tmp)).to_ollama_tools()
+        registry = build_default_registry(Path(tmp))
+        all_tools_compact = registry.select_tools_for_query("", mode="all", compact=False)
+        case_tools_map = {
+            case["id"]: (
+                registry.select_tools_for_query(
+                    case["prompt"],
+                    mode=eff_tool_mode,
+                    compact=(eff_tool_mode == "smart"),
+                )
+                if eff_tool_mode == "smart"
+                else all_tools_compact
+            )
+            for case in cases
+            if case.get("expected_tool")
+        }
 
     results_by_id: dict[str, dict[str, Any]] = {
         case["id"]: {
@@ -131,6 +161,7 @@ def evaluate_models(
             "filler_violations": 0,
             "avg_ms": 0.0,
             "avg_tps": 0.0,
+            "by_category": {},
         }
         for m in model_names
     }
@@ -140,17 +171,31 @@ def evaluate_models(
     # Iterar primero por modelo evita intercambiar modelos 8B en RAM en cada caso.
     for model_idx, model_name in enumerate(model_names):
         print(f"\nEvaluando modelo [{model_idx + 1}/{len(model_names)}]: {model_name} (ctx={num_ctx}, think={think})")
+
+        warmup_fn = getattr(cli, "warmup_model", None)
+        if warmup and callable(warmup_fn):
+            try:
+                ok_warm = bool(warmup_fn(model_name, keep_alive=CONFIG.keep_alive))
+                print(f"  [{model_name}] Warm-up previo: {'OK' if ok_warm else 'omitido'}", flush=True)
+            except Exception as exc:
+                print(f"  [{model_name}] Warm-up omitido ({exc})", flush=True)
+
         for case_idx, case in enumerate(cases, start=1):
+            cat = str(case.get("category", "general"))
+            cat_stats = summary[model_name]["by_category"].setdefault(cat, {"passed": 0, "total": 0})
+            cat_stats["total"] += 1
+
             use_tools = bool(case.get("expected_tool"))
+            tools_for_case = case_tools_map.get(case["id"]) if use_tools else None
             t0 = time.monotonic()
             try:
                 resp = cli.chat(
                     model=model_name,
                     messages=[
-                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "system", "content": system_prompt},
                         {"role": "user", "content": case["prompt"]},
                     ],
-                    tools=tools_schema if use_tools else None,
+                    tools=tools_for_case,
                     options={
                         "num_ctx": num_ctx,
                         "num_predict": num_predict,
@@ -172,11 +217,16 @@ def evaluate_models(
                 scored = score_case(case, resp.content, resp.tool_calls)
                 if scored["passed"]:
                     summary[model_name]["passed"] += 1
+                    cat_stats["passed"] += 1
                 if not scored["checks"].get("no_filler", True):
                     summary[model_name]["filler_violations"] += 1
                 if use_tools:
                     summary[model_name]["tool_total"] += 1
-                    if scored["checks"].get("expected_tool") and scored["checks"].get("required_args", True):
+                    if (
+                        scored["checks"].get("expected_tool")
+                        and scored["checks"].get("required_args", True)
+                        and scored["checks"].get("required_args_any", True)
+                    ):
                         summary[model_name]["tool_ok"] += 1
 
                 results_by_id[case["id"]]["models"][model_name] = {
@@ -231,7 +281,14 @@ def evaluate_models(
     report = {
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "models": model_names,
-        "options": {"timeout_sec": timeout_sec, "num_ctx": num_ctx, "num_predict": num_predict, "think": think},
+        "options": {
+            "timeout_sec": timeout_sec,
+            "num_ctx": num_ctx,
+            "num_predict": num_predict,
+            "think": think,
+            "warmup": warmup,
+            "tool_selection": eff_tool_mode,
+        },
         "summary": summary,
         "cases": results,
     }
@@ -241,7 +298,7 @@ def evaluate_models(
 
 
 def _print_summary(report: dict[str, Any]) -> None:
-    print("\nResumen comparativo J.A.S.P.E.R. Evaluation v2")
+    print("\nResumen comparativo J.A.S.P.E.R. Evaluation v3")
     print("-" * 86)
     print(f"{'Modelo':26s} {'Pass':>10s} {'Tools':>8s} {'Mulet.':>7s} {'Err':>5s} {'ms':>8s} {'tok/s':>8s}")
     print("-" * 86)
@@ -252,6 +309,10 @@ def _print_summary(report: dict[str, Any]) -> None:
             f"{model_name[:26]:26s} {pass_txt:>10s} {tool_txt:>8s} "
             f"{st['filler_violations']:>7d} {st.get('errors', 0):>5d} {st['avg_ms']:>8.0f} {st['avg_tps']:>8.1f}"
         )
+        cats = st.get("by_category") or {}
+        if cats:
+            parts = [f"{k}={v['passed']}/{v['total']}" for k, v in sorted(cats.items())]
+            print(f"  Categorías: {' | '.join(parts)}")
     print("-" * 86)
 
 
@@ -267,6 +328,10 @@ def main() -> None:
     parser.add_argument("--think", dest="think", action="store_true", help="Activa razonamiento <think> en Qwen3.")
     parser.add_argument("--no-think", dest="think", action="store_false", help="Desactiva <think> (por defecto, más rápido).")
     parser.set_defaults(think=False)
+    parser.add_argument("--warmup", dest="warmup", action="store_true", help="Precarga el modelo antes del caso #1 (defecto).")
+    parser.add_argument("--no-warmup", dest="warmup", action="store_false", help="Omite warm-up previo.")
+    parser.set_defaults(warmup=True)
+    parser.add_argument("--tool-selection", choices=["smart", "all"], default="smart")
     args = parser.parse_args()
 
     models = [args.model]
@@ -281,6 +346,8 @@ def main() -> None:
         num_ctx=args.num_ctx,
         num_predict=args.num_predict,
         think=args.think,
+        warmup=args.warmup,
+        tool_selection=args.tool_selection,
     )
     _print_summary(report)
     print(f"Reporte guardado en: {args.output}")
