@@ -45,14 +45,16 @@ python main.py --modo voz
 
 ## 3. Flujo de Fine-Tuning QLoRA (Google Colab T4 gratuita o GPU NVIDIA local)
 
-Mientras usas J.A.S.P.E.R., cada turno exitoso se guarda automáticamente en `training/raw_logs.jsonl`.
+El registro de conversaciones está desactivado por defecto. Para activarlo, configura `JASPER_ENABLE_TRAINING_LOGS=true` en `.env`. Los turnos se escriben en `training/raw_logs.jsonl` con `approved: false`; revisa y aprueba manualmente solo ejemplos sin información sensible y con respuestas correctas.
 
 ### Paso A: Construir el dataset supervisado en Windows
 ```powershell
 .\.venv\Scripts\Activate.ps1
 python training/dataset_builder.py
 ```
-Esto valida y combina `training/seed_dataset.jsonl` + `training/raw_logs.jsonl` en `training/dataset_final.jsonl`.
+Esto valida y combina la semilla con registros que tengan `approved: true`. Antes de aprobar un turno, revisa manualmente el prompt, las respuestas, las salidas de herramientas y cualquier dato sensible; el opt-in solo controla el registro local, no equivale a una aprobación para entrenar. Los turnos que usaron imágenes se excluyen porque no se guardan las imágenes y convertirlos a texto produciría ejemplos engañosos.
+
+Este pipeline ajusta principalmente comportamiento lingüístico y uso de herramientas. No entrena la percepción visual: el ajuste mantiene congeladas las capas de visión y necesita un dataset multimodal real (imágenes vinculadas a instrucciones) para mejorar esa capacidad.
 
 ### Paso B: Entrenar con Unsloth en Google Colab (GPU T4 16 GB gratuita)
 1. Abre un notebook nuevo en Google Colab con entorno de ejecución **T4 GPU**.
@@ -74,7 +76,13 @@ ollama create jasper-qwen3-vl -f Modelfile
 # Prueba directa
 ollama run jasper-qwen3-vl "Revisa estado operativo."
 ```
-Finalmente, actualiza `.env`:
+### Paso D: Comparar el modelo antes de activarlo
+Con Ollama activo, ejecuta desde `jasper_local/`:
+```powershell
+cd ..
+python training/evaluate_ollama.py --model qwen3-vl:8b --compare-model jasper-qwen3-vl
+```
+El informe local `training/evaluation_results.json` conserva las respuestas junto a una rúbrica para revisión humana; no calcula una puntuación semántica automática. Los casos actuales son textuales y no miden visión ni ejecución real de herramientas. Activa el modelo ajustado en `.env` solo después de revisar la comparación:
 ```ini
 JASPER_MODEL=jasper-qwen3-vl
 ```
@@ -82,8 +90,10 @@ JASPER_MODEL=jasper-qwen3-vl
 ---
 
 ## 4. Seguridad operativa integrada
-- Todas las lecturas, escrituras y ejecuciones de scripts se confinan estrictamente dentro de `workspace/`.
+- Las rutas de archivos se confinan dentro de `workspace/`; esto no convierte la ejecución de Python en una sandbox del sistema operativo.
 - `abrir_programa` usa una lista blanca de ejecutables con `shell=False` (sin inyección de shell).
 - `cerrar_programa` bloquea procesos críticos del sistema operativo Windows.
-- `gestionar_archivo(accion="eliminar", ...)` inspecciona archivos `.py` modificados hoy y exige confirmación explícita (`CONFIRMAR`) en consola.
+- `gestionar_archivo(accion="eliminar", ...)` siempre exige confirmación explícita (`CONFIRMAR`) en consola.
+- La ejecución de Python está desactivada por defecto. Habilitar `JASPER_ALLOW_PYTHON_EXECUTION=true` permite que el script actúe con los permisos de tu usuario; limitar la ruta y el tiempo no constituye una sandbox.
+- Ejecuta `python -m unittest discover -s tests` desde `jasper_local/` para validar el filtrado del dataset.
 - `pyautogui.FAILSAFE = True` activo: mover el cursor a la esquina superior izquierda aborta cualquier acción GUI.

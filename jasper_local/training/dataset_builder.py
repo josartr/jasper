@@ -132,8 +132,17 @@ def construir_dataset(
     raw_items = _cargar_jsonl(raw_path)
 
     filtrados_raw = [
-        item for item in raw_items if incluir_no_aprobados or item.get("approved", True)
+        item
+        for item in raw_items
+        if (incluir_no_aprobados or item.get("approved") is True)
+        and not item.get("has_image", False)
     ]
+    omitidos_sin_revision = sum(
+        1
+        for item in raw_items
+        if item.get("approved") is not True
+    )
+    omitidos_con_imagen = sum(1 for item in raw_items if item.get("has_image", False))
 
     vistos: set[str] = set()
     finales: list[dict[str, Any]] = []
@@ -166,6 +175,8 @@ def construir_dataset(
     return {
         "seed_leidos": len(seed_items),
         "raw_leidos": len(filtrados_raw),
+        "raw_pendientes_revision": omitidos_sin_revision,
+        "raw_con_imagen_omitidos": omitidos_con_imagen,
         "descartados": descartados,
         "total_final": len(finales),
         "con_tool_calls": con_tools,
@@ -179,7 +190,11 @@ def main() -> None:
     parser.add_argument("--seed", type=Path, default=DEFAULT_SEED)
     parser.add_argument("--raw", type=Path, default=DEFAULT_RAW)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--all-raw", action="store_true", help="Incluye logs sin marca approved.")
+    parser.add_argument(
+        "--all-raw",
+        action="store_true",
+        help="Incluye logs no aprobados; úsalo solo tras revisión manual de privacidad y calidad.",
+    )
     args = parser.parse_args()
 
     stats = construir_dataset(
@@ -191,6 +206,8 @@ def main() -> None:
     print("Dataset QLoRA compilado correctamente:")
     print(f"  - Ejemplos semilla : {stats['seed_leidos']}")
     print(f"  - Logs reales      : {stats['raw_leidos']}")
+    print(f"  - Pendientes de revisión: {stats['raw_pendientes_revision']}")
+    print(f"  - Ejemplos con imagen omitidos: {stats['raw_con_imagen_omitidos']}")
     print(f"  - Descartados      : {stats['descartados']}")
     print(f"  - Total único      : {stats['total_final']} ({stats['con_tool_calls']} con tool_calls)")
     print(f"  - Salida           : {args.output}")

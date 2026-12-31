@@ -133,7 +133,7 @@ class JasperBrain:
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "session_id": self.session_id,
             "model": self.model,
-            "approved": True,
+            "approved": False,
             "has_image": tuvo_imagen,
             "voice_mode": modo_voz,
             "messages": mensajes_limpios,
@@ -283,14 +283,15 @@ class JasperBrain:
         texto_final = (mensaje.content or "").strip() or "Operación ejecutada sin salida adicional."
         self.memory.guardar_mensaje(self.session_id, "assistant", texto_final)
 
-        try:
-            self._registrar_log_entrenamiento(
-                entrada_usuario=entrada_usuario,
-                turnos_turno=turnos_del_ciclo,
-                tuvo_imagen=tuvo_imagen,
-                modo_voz=modo_voz,
-            )
-        except OSError:
-            pass
+        if CONFIG.enable_training_logs:
+            try:
+                self._registrar_log_entrenamiento(
+                    entrada_usuario=entrada_usuario,
+                    turnos_turno=turnos_del_ciclo,
+                    tuvo_imagen=tuvo_imagen,
+                    modo_voz=modo_voz,
+                )
+            except OSError as exc:
+                print(f"[AVISO] No se pudo guardar el turno para revisión de entrenamiento: {exc}")
 
         return texto_final

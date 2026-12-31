@@ -15,7 +15,9 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,7 @@ from trl import SFTConfig, SFTTrainer
 
 
 DEFAULT_BASE_MODEL = "unsloth/Qwen3-VL-8B-Instruct-unsloth-bnb-4bit"
+VALID_ROLES = {"system", "user", "assistant", "tool"}
 
 
 def cargar_ejemplos_jsonl(ruta: Path) -> list[dict[str, Any]]:
@@ -32,13 +35,48 @@ def cargar_ejemplos_jsonl(ruta: Path) -> list[dict[str, Any]]:
         raise FileNotFoundError(f"Dataset no encontrado: {ruta}")
     filas: list[dict[str, Any]] = []
     with ruta.open("r", encoding="utf-8") as fh:
-        for linea in fh:
+        for numero, linea in enumerate(fh, start=1):
             linea = linea.strip()
             if linea:
-                filas.append(json.loads(linea))
-    if not filas:
-        raise ValueError("El archivo dataset_final.jsonl está vacío.")
-    return filas
+                try:
+                    fila = json.loads(linea)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"JSON inválido en {ruta}, línea {numero}: {exc}") from exc
+                if not isinstance(fila, dict) or not isinstance(fila.get("messages"), list):
+                    raise ValueError(f"Registro inválido en {ruta}, línea {numero}: falta messages.")
+                filas.append(fila)
+        if not filas:
+            raise ValueError("El archivo dataset_final.jsonl está vacío.")
+        for numero, fila in enumerate(filas, start=1):
+            if not all(isinstance(msg, dict) for msg in fila["messages"]):
+                raise ValueError(f"Conversación {numero} inválida: messages debe contener objetos.")
+            for mensaje in fila["messages"]:
+                if mensaje.get("role") not in VALID_ROLES:
+                    raise ValueError(
+                        f"Conversación {numero} inválida: rol no permitido "
+                        f"{mensaje.get('role')!r}."
+                    )
+                if not isinstance(mensaje.get("content", ""), str):
+                    raise ValueError(
+                        f"Conversación {numero} inválida: content debe ser texto."
+                    )
+                calls = mensaje.get("tool_calls", [])
+                if not isinstance(calls, list) or any(
+                    not isinstance(call, dict)
+                    or not isinstance(call.get("function"), dict)
+                    or not isinstance(call["function"].get("name"), str)
+                    or not isinstance(call["function"].get("arguments", {}), dict)
+                    for call in calls
+                ):
+                    raise ValueError(
+                        f"Conversación {numero} inválida: formato de tool_calls incorrecto."
+                    )
+            roles = {msg.get("role") for msg in fila["messages"]}
+            if "user" not in roles or "assistant" not in roles:
+                raise ValueError(
+                    f"Conversación {numero} inválida: debe contener mensajes user y assistant."
+                )
+        return filas
 
 
 def formatear_chatml_qwen(messages: list[dict[str, Any]]) -> str:
@@ -79,28 +117,8 @@ def cargar_modelo_unsloth(model_name: str, max_seq_length: int):
     """Carga Qwen3-VL-8B en 4-bit vía FastVisionModel (fallback a FastLanguageModel)."""
     try:
         from unsloth import FastVisionModel
-
-        model, tokenizer = FastVisionModel.from_pretrained(
-            model_name=model_name,
-            max_seq_length=max_seq_length,
-            load_in_4bit=True,
-            use_gradient_checkpointing="unsloth",
-        )
-        model = FastVisionModel.get_peft_model(
-            model,
-            finetune_vision_layers=False,
-            finetune_language_layers=True,
-            finetune_attention_modules=True,
-            finetune_mlp_modules=True,
-            r=16,
-            lora_alpha=16,
-            lora_dropout=0.0,
-            bias="none",
-            random_state=42,
-        )
-        return model, tokenizer, "vision"
-    except Exception as exc:
-        print(f"[INFO] FastVisionModel no disponible ({exc}); usando FastLanguageModel...")
+    except ImportError as exc:
+        print(f"[INFO] FastVisionModel no está disponible ({exc}); usando FastLanguageModel...")
         from unsloth import FastLanguageModel
 
         model, tokenizer = FastLanguageModel.from_pretrained(
@@ -129,8 +147,32 @@ def cargar_modelo_unsloth(model_name: str, max_seq_length: int):
         )
         return model, tokenizer, "language"
 
+    model, tokenizer = FastVisionModel.from_pretrained(
+        model_name=model_name,
+        max_seq_length=max_seq_length,
+        load_in_4bit=True,
+        use_gradient_checkpointing="unsloth",
+    )
+    model = FastVisionModel.get_peft_model(
+        model,
+        finetune_vision_layers=False,
+        finetune_language_layers=True,
+        finetune_attention_modules=True,
+        finetune_mlp_modules=True,
+        r=16,
+        lora_alpha=16,
+        lora_dropout=0.0,
+        bias="none",
+        random_state=42,
+    )
+    return model, tokenizer, "vision"
+
 
 def entrenar(args: argparse.Namespace) -> None:
+    if args.max_seq_len < 128 or args.epochs < 1 or args.batch_size < 1 or args.grad_accum < 1:
+        raise ValueError("Secuencia, épocas, batch size y acumulación deben ser valores positivos.")
+    if args.lr <= 0:
+        raise ValueError("--lr debe ser mayor que cero.")
     if not torch.cuda.is_available():
         raise RuntimeError(
             "No se detectó GPU CUDA. Ejecuta train_qlora.py en Google Colab (GPU T4) o en una GPU NVIDIA."
@@ -181,6 +223,35 @@ def entrenar(args: argparse.Namespace) -> None:
     model.save_pretrained(str(args.output_dir))
     tokenizer.save_pretrained(str(args.output_dir))
     print(f"Adaptador LoRA guardado en: {args.output_dir}")
+
+    dataset_hash = hashlib.sha256(args.dataset.read_bytes()).hexdigest()
+    manifest = {
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "base_model": args.base_model,
+        "loader": loader_kind,
+        "dataset": str(args.dataset.resolve()),
+        "dataset_sha256": dataset_hash,
+        "examples": len(ejemplos),
+        "hyperparameters": {
+            "max_seq_len": args.max_seq_len,
+            "epochs": args.epochs,
+            "batch_size": args.batch_size,
+            "grad_accum": args.grad_accum,
+            "learning_rate": args.lr,
+            "quantization": args.quant,
+            "lora_rank": 16,
+            "lora_alpha": 16,
+            "lora_dropout": 0.0,
+            "seed": 42,
+        },
+        "runtime": {
+            "torch": torch.__version__,
+            "cuda": torch.version.cuda,
+            "gpu": torch.cuda.get_device_name(0),
+        },
+    }
+    with (args.output_dir / "training_manifest.json").open("w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, ensure_ascii=False, indent=2)
 
     if args.export_gguf:
         gguf_dir = Path(f"{args.output_dir}_gguf")

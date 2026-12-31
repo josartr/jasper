@@ -254,15 +254,21 @@ def gestionar_archivo(accion: str, ruta: str, contenido: str = "") -> str:
 
 def ejecutar_python(ruta_script: str) -> str:
     """
-    Ejecuta un script Python confinado dentro de workspace/ con timeout de 20 segundos
-    y devuelve código de salida, stdout y stderr para auto-corrección de errores.
+    Ejecuta un script Python de workspace/ con timeout de 20 segundos si el usuario
+    habilitó explícitamente esta capacidad en la configuración. No es una sandbox.
 
     Args:
         ruta_script: Ruta relativa del script .py dentro de workspace/.
 
     Returns:
-        Salida formateada con exit_code, stdout y stderr.
+        Bloqueo o salida formateada con exit_code, stdout y stderr.
     """
+    if not CONFIG.allow_python_execution:
+        return (
+            "Ejecución bloqueada: configura JASPER_ALLOW_PYTHON_EXECUTION=true en .env "
+            "para habilitarla explícitamente. workspace/ no es una sandbox de seguridad."
+        )
+
     try:
         objetivo = _resolver_ruta_workspace(ruta_script)
     except ValueError as exc:
