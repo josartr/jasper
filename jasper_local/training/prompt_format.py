@@ -100,6 +100,7 @@ def render_modelfile(
     system_prompt: str | None = None,
     num_ctx: int = 8192,
     temperature: float = 0.25,
+    mmproj_filename: str | None = None,
 ) -> str:
     """Genera un Modelfile de Ollama 100% alineado con format_qwen3_chatml."""
     if system_prompt is None:
@@ -108,11 +109,15 @@ def render_modelfile(
         system_prompt = SYSTEM_PROMPT
 
     escaped_sys = system_prompt.replace('"""', '\\"\\"\\"')
+    from_block = f"FROM {gguf_filename}"
+    if mmproj_filename:
+        from_block += f"\nFROM {mmproj_filename}"
+
     return f'''# Modelfile generado automáticamente por J.A.S.P.E.R. v2
 # Uso en consola (dentro de jasper_local/training/):
 #   ollama create jasper-qwen3-vl -f Modelfile
 
-FROM {gguf_filename}
+{from_block}
 
 PARAMETER num_ctx {num_ctx}
 PARAMETER temperature {temperature}

@@ -3,9 +3,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from core.ollama_client import OllamaResponse
 from tools import build_default_registry
 from training.dataset_builder import MULETILLAS_PROHIBIDAS, construir_dataset
-from training.evaluate_ollama import load_cases, score_case
+from training.evaluate_ollama import evaluate_models, load_cases, score_case
 from training.pii_redactor import redact_text
 from training.prompt_format import format_qwen3_chatml, get_canonical_tools, render_modelfile
 
@@ -98,6 +99,55 @@ class TrainingPipelineTests(unittest.TestCase):
             chosen = item["chosen"][0]["content"].lower()
             for filler in MULETILLAS_PROHIBIDAS:
                 self.assertNotIn(filler, chosen)
+
+    def test_render_modelfile_includes_mmproj(self) -> None:
+        mf = render_modelfile(
+            gguf_filename="./model.gguf",
+            mmproj_filename="./mmproj.gguf",
+        )
+        self.assertIn("FROM ./model.gguf\nFROM ./mmproj.gguf", mf)
+
+    def test_evaluate_models_order_unload_and_error_isolation(self) -> None:
+        events: list[str] = []
+
+        class _FakeEvalClient:
+            def chat(self, *, model: str, messages, tools=None, options=None, keep_alive="15m", think=None):
+                events.append(f"chat:{model}:{messages[-1]['content']}:think={think}")
+                if model == "m1" and messages[-1]["content"] == "p2":
+                    raise RuntimeError("timed out")
+                return OllamaResponse(content="Sistemas nominales.", eval_count=3)
+
+            def unload_model(self, model_name: str) -> None:
+                events.append(f"unload:{model_name}")
+
+        cases = [
+            {"id": "c1", "prompt": "p1", "rubric": "r1"},
+            {"id": "c2", "prompt": "p2", "rubric": "r2"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "eval.json"
+            report = evaluate_models(
+                cases,
+                ["m1", "m2"],
+                out_path,
+                client=_FakeEvalClient(),  # type: ignore[arg-type]
+                think=False,
+            )
+            self.assertEqual(
+                events,
+                [
+                    "chat:m1:p1:think=False",
+                    "chat:m1:p2:think=False",
+                    "unload:m1",
+                    "chat:m2:p1:think=False",
+                    "chat:m2:p2:think=False",
+                ],
+            )
+            self.assertEqual(report["summary"]["m1"]["passed"], 1)
+            self.assertEqual(report["summary"]["m1"]["errors"], 1)
+            self.assertEqual(report["summary"]["m2"]["passed"], 2)
+            self.assertEqual(report["summary"]["m2"]["errors"], 0)
+            self.assertIn("error", report["cases"][1]["models"]["m1"])
 
 
 if __name__ == "__main__":

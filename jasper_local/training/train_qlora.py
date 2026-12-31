@@ -434,14 +434,41 @@ def _run_dpo(args: argparse.Namespace, torch_mod: Any) -> None:
 def _maybe_export_gguf(model: Any, tokenizer: Any, args: argparse.Namespace) -> None:
     if not args.export_gguf:
         return
-    gguf_dir = Path(f"{args.output_dir}_gguf")
-    print(f"Exportando modelo fusionado a GGUF ({args.quant}) en {gguf_dir}...")
-    model.save_pretrained_gguf(str(gguf_dir), tokenizer, quantization_method=args.quant)
-    modelfile_src = args.output_dir / "Modelfile"
-    if modelfile_src.is_file():
-        gguf_dir.mkdir(parents=True, exist_ok=True)
-        (gguf_dir / "Modelfile").write_text(modelfile_src.read_text(encoding="utf-8"), encoding="utf-8")
-    print(f"Exportación completada en {gguf_dir}. Ejecuta: ollama create jasper-qwen3-vl -f Modelfile")
+    base_dir = Path(args.output_dir)
+    print(f"Exportando modelo fusionado a GGUF ({args.quant}) desde {base_dir}...")
+    # Unsloth suele añadir `_gguf` automáticamente; evitamos duplicarlo como `_gguf_gguf`.
+    model.save_pretrained_gguf(str(base_dir), tokenizer, quantization_method=args.quant)
+
+    candidates = [
+        Path(f"{base_dir}_gguf"),
+        Path(f"{base_dir}_gguf_gguf"),
+        base_dir,
+    ]
+    export_dir = next((d for d in candidates if d.is_dir() and list(d.glob("*.gguf"))), Path(f"{base_dir}_gguf"))
+    gguf_files = sorted(export_dir.glob("*.gguf")) if export_dir.is_dir() else []
+    mmproj_file = next((p for p in gguf_files if "mmproj" in p.name.lower()), None)
+    main_gguf = next((p for p in gguf_files if "mmproj" not in p.name.lower()), None)
+
+    export_dir.mkdir(parents=True, exist_ok=True)
+    if main_gguf is not None:
+        modelfile_txt = render_modelfile(
+            gguf_filename=f"./{main_gguf.name}",
+            mmproj_filename=f"./{mmproj_file.name}" if mmproj_file else None,
+            num_ctx=8192,
+            temperature=0.25,
+        )
+        (export_dir / "Modelfile").write_text(modelfile_txt, encoding="utf-8")
+    else:
+        modelfile_src = args.output_dir / "Modelfile"
+        if modelfile_src.is_file():
+            (export_dir / "Modelfile").write_text(modelfile_src.read_text(encoding="utf-8"), encoding="utf-8")
+
+    print(f"Exportación completada en {export_dir}.")
+    if main_gguf:
+        print(f"  Modelo GGUF : {main_gguf.name}")
+    if mmproj_file:
+        print(f"  Visión mmproj: {mmproj_file.name}")
+    print("Ejecuta: ollama create jasper-qwen3-vl -f Modelfile")
 
 
 def parse_args() -> argparse.Namespace:

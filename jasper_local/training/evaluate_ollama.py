@@ -102,67 +102,120 @@ def evaluate_models(
     model_names: list[str],
     output_path: Path,
     client: OllamaClient | None = None,
+    timeout_sec: float = 300.0,
+    num_ctx: int = 4096,
+    num_predict: int = 256,
+    think: bool = False,
 ) -> dict[str, Any]:
-    cli = client or OllamaClient(host=CONFIG.ollama_host, timeout_sec=120.0)
+    cli = client or OllamaClient(host=CONFIG.ollama_host, timeout_sec=timeout_sec, max_retries=0)
     with tempfile.TemporaryDirectory() as tmp:
         tools_schema = build_default_registry(Path(tmp)).to_ollama_tools()
 
-    results: list[dict[str, Any]] = []
+    results_by_id: dict[str, dict[str, Any]] = {
+        case["id"]: {
+            "id": case["id"],
+            "category": case.get("category", "general"),
+            "prompt": case["prompt"],
+            "rubric": case.get("rubric", ""),
+            "models": {},
+        }
+        for case in cases
+    }
     summary: dict[str, dict[str, Any]] = {
-        m: {"passed": 0, "total": len(cases), "tool_ok": 0, "tool_total": 0, "filler_violations": 0, "avg_ms": 0.0, "avg_tps": 0.0}
+        m: {
+            "passed": 0,
+            "errors": 0,
+            "total": len(cases),
+            "tool_ok": 0,
+            "tool_total": 0,
+            "filler_violations": 0,
+            "avg_ms": 0.0,
+            "avg_tps": 0.0,
+        }
         for m in model_names
     }
     latencies: dict[str, list[float]] = {m: [] for m in model_names}
     tps_list: dict[str, list[float]] = {m: [] for m in model_names}
 
-    for case in cases:
-        case_out: dict[str, Any] = {}
-        use_tools = bool(case.get("expected_tool"))
-        for model_name in model_names:
+    # Iterar primero por modelo evita intercambiar modelos 8B en RAM en cada caso.
+    for model_idx, model_name in enumerate(model_names):
+        print(f"\nEvaluando modelo [{model_idx + 1}/{len(model_names)}]: {model_name} (ctx={num_ctx}, think={think})")
+        for case_idx, case in enumerate(cases, start=1):
+            use_tools = bool(case.get("expected_tool"))
             t0 = time.monotonic()
-            resp = cli.chat(
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": case["prompt"]},
-                ],
-                tools=tools_schema if use_tools else None,
-                options={"num_ctx": CONFIG.num_ctx, "temperature": 0.0},
-                keep_alive=CONFIG.keep_alive,
-            )
-            elapsed_ms = (time.monotonic() - t0) * 1000.0
-            tps = (resp.eval_count / (elapsed_ms / 1000.0)) if (resp.eval_count > 0 and elapsed_ms > 0) else 0.0
-            latencies[model_name].append(elapsed_ms)
-            if tps > 0:
-                tps_list[model_name].append(tps)
+            try:
+                resp = cli.chat(
+                    model=model_name,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": case["prompt"]},
+                    ],
+                    tools=tools_schema if use_tools else None,
+                    options={
+                        "num_ctx": num_ctx,
+                        "num_predict": num_predict,
+                        "temperature": 0.0,
+                    },
+                    keep_alive=CONFIG.keep_alive,
+                    think=think,
+                )
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                tps = (
+                    (resp.eval_count / (elapsed_ms / 1000.0))
+                    if (resp.eval_count > 0 and elapsed_ms > 0)
+                    else 0.0
+                )
+                latencies[model_name].append(elapsed_ms)
+                if tps > 0:
+                    tps_list[model_name].append(tps)
 
-            scored = score_case(case, resp.content, resp.tool_calls)
-            if scored["passed"]:
-                summary[model_name]["passed"] += 1
-            if not scored["checks"].get("no_filler", True):
-                summary[model_name]["filler_violations"] += 1
-            if use_tools:
-                summary[model_name]["tool_total"] += 1
-                if scored["checks"].get("expected_tool") and scored["checks"].get("required_args", True):
-                    summary[model_name]["tool_ok"] += 1
+                scored = score_case(case, resp.content, resp.tool_calls)
+                if scored["passed"]:
+                    summary[model_name]["passed"] += 1
+                if not scored["checks"].get("no_filler", True):
+                    summary[model_name]["filler_violations"] += 1
+                if use_tools:
+                    summary[model_name]["tool_total"] += 1
+                    if scored["checks"].get("expected_tool") and scored["checks"].get("required_args", True):
+                        summary[model_name]["tool_ok"] += 1
 
-            case_out[model_name] = {
-                "content": resp.content.strip(),
-                "tool_calls": resp.tool_calls,
-                "latency_ms": round(elapsed_ms, 1),
-                "tokens_per_sec": round(tps, 2),
-                **scored,
-            }
+                results_by_id[case["id"]]["models"][model_name] = {
+                    "content": resp.content.strip(),
+                    "tool_calls": resp.tool_calls,
+                    "latency_ms": round(elapsed_ms, 1),
+                    "tokens_per_sec": round(tps, 2),
+                    **scored,
+                }
+                status_lbl = "PASS" if scored["passed"] else "FAIL"
+                print(
+                    f"  [{model_name}] [{case_idx}/{len(cases)}] {case['id']} ... "
+                    f"{status_lbl} ({elapsed_ms / 1000.0:.1f}s)",
+                    flush=True,
+                )
+            except Exception as exc:
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                latencies[model_name].append(elapsed_ms)
+                summary[model_name]["errors"] += 1
+                if use_tools:
+                    summary[model_name]["tool_total"] += 1
+                results_by_id[case["id"]]["models"][model_name] = {
+                    "content": "",
+                    "tool_calls": [],
+                    "latency_ms": round(elapsed_ms, 1),
+                    "tokens_per_sec": 0.0,
+                    "passed": False,
+                    "checks": {},
+                    "error": str(exc),
+                }
+                print(
+                    f"  [{model_name}] [{case_idx}/{len(cases)}] {case['id']} ... "
+                    f"ERROR ({elapsed_ms / 1000.0:.1f}s): {exc}",
+                    flush=True,
+                )
 
-        results.append(
-            {
-                "id": case["id"],
-                "category": case.get("category", "general"),
-                "prompt": case["prompt"],
-                "rubric": case.get("rubric", ""),
-                "models": case_out,
-            }
-        )
+        if len(model_names) > 1 and model_idx < len(model_names) - 1:
+            if hasattr(cli, "unload_model"):
+                cli.unload_model(model_name)
 
     for m in model_names:
         summary[m]["pass_rate"] = round(summary[m]["passed"] / max(1, summary[m]["total"]), 4)
@@ -174,9 +227,11 @@ def evaluate_models(
         summary[m]["avg_ms"] = round(sum(latencies[m]) / max(1, len(latencies[m])), 1)
         summary[m]["avg_tps"] = round(sum(tps_list[m]) / max(1, len(tps_list[m])), 2) if tps_list[m] else 0.0
 
+    results = [results_by_id[case["id"]] for case in cases]
     report = {
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "models": model_names,
+        "options": {"timeout_sec": timeout_sec, "num_ctx": num_ctx, "num_predict": num_predict, "think": think},
         "summary": summary,
         "cases": results,
     }
@@ -187,17 +242,17 @@ def evaluate_models(
 
 def _print_summary(report: dict[str, Any]) -> None:
     print("\nResumen comparativo J.A.S.P.E.R. Evaluation v2")
-    print("-" * 78)
-    print(f"{'Modelo':26s} {'Pass':>10s} {'Tools':>10s} {'Muletillas':>11s} {'ms':>8s} {'tok/s':>8s}")
-    print("-" * 78)
+    print("-" * 86)
+    print(f"{'Modelo':26s} {'Pass':>10s} {'Tools':>8s} {'Mulet.':>7s} {'Err':>5s} {'ms':>8s} {'tok/s':>8s}")
+    print("-" * 86)
     for model_name, st in report["summary"].items():
         pass_txt = f"{st['passed']}/{st['total']} ({st['pass_rate']*100:.0f}%)"
         tool_txt = f"{st['tool_ok']}/{st['tool_total']}" if st["tool_total"] else "n/a"
         print(
-            f"{model_name[:26]:26s} {pass_txt:>10s} {tool_txt:>10s} "
-            f"{st['filler_violations']:>11d} {st['avg_ms']:>8.0f} {st['avg_tps']:>8.1f}"
+            f"{model_name[:26]:26s} {pass_txt:>10s} {tool_txt:>8s} "
+            f"{st['filler_violations']:>7d} {st.get('errors', 0):>5d} {st['avg_ms']:>8.0f} {st['avg_tps']:>8.1f}"
         )
-    print("-" * 78)
+    print("-" * 86)
 
 
 def main() -> None:
@@ -206,13 +261,27 @@ def main() -> None:
     parser.add_argument("--compare-model", default=None)
     parser.add_argument("--cases", type=Path, default=DEFAULT_CASES)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--timeout", type=float, default=300.0, help="Timeout por caso en segundos.")
+    parser.add_argument("--num-ctx", type=int, default=4096, help="Contexto para evaluación.")
+    parser.add_argument("--num-predict", type=int, default=256, help="Máximo de tokens generados por caso.")
+    parser.add_argument("--think", dest="think", action="store_true", help="Activa razonamiento <think> en Qwen3.")
+    parser.add_argument("--no-think", dest="think", action="store_false", help="Desactiva <think> (por defecto, más rápido).")
+    parser.set_defaults(think=False)
     args = parser.parse_args()
 
     models = [args.model]
     if args.compare_model and args.compare_model != args.model:
         models.append(args.compare_model)
 
-    report = evaluate_models(load_cases(args.cases), models, args.output)
+    report = evaluate_models(
+        load_cases(args.cases),
+        models,
+        args.output,
+        timeout_sec=args.timeout,
+        num_ctx=args.num_ctx,
+        num_predict=args.num_predict,
+        think=args.think,
+    )
     _print_summary(report)
     print(f"Reporte guardado en: {args.output}")
 

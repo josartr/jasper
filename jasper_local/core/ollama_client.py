@@ -187,11 +187,29 @@ class OllamaClient:
                 raise RuntimeError(f"Ollama HTTP {exc.code}: {detail or exc.reason}") from exc
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
                 last_exc = exc
+                is_timeout = isinstance(exc, TimeoutError) or isinstance(
+                    getattr(exc, "reason", None), TimeoutError
+                )
+                if is_timeout and method.upper() == "POST":
+                    raise RuntimeError(f"Ollama no responde en {self.host}: {exc}") from exc
                 if attempt < self.max_retries:
                     time.sleep(0.4 * (2**attempt))
                     continue
                 raise RuntimeError(f"Ollama no responde en {self.host}: {exc}") from exc
         raise RuntimeError(f"Fallo conectando con Ollama en {self.host}: {last_exc}")
+
+    def unload_model(self, model_name: str, timeout: float = 15.0) -> None:
+        """Descarga un modelo de RAM/VRAM enviando keep_alive=0 (silencioso ante error)."""
+        try:
+            with self._open_json(
+                "POST",
+                "/api/chat",
+                payload={"model": model_name, "messages": [], "keep_alive": 0, "stream": False},
+                timeout=timeout,
+            ) as resp:
+                resp.read()
+        except Exception:
+            pass
 
     def list_models(self, timeout: float = 4.0) -> list[dict[str, Any]]:
         """Lista modelos instalados en Ollama (/api/tags)."""
