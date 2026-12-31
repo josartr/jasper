@@ -168,6 +168,107 @@ class BrainTests(unittest.TestCase):
             finally:
                 mem.cerrar()
 
+    def test_auto_episode_on_multi_tool_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = JasperConfig(db_path=root / "m.db", workspace_dir=root / "ws")
+            mem = JasperMemory(cfg.db_path)
+            fake = _FakeOllamaClient(
+                [
+                    [
+                        StreamChunk(
+                            tool_calls=[
+                                {"type": "function", "function": {"name": "estado_sistema", "arguments": {}}},
+                                {
+                                    "type": "function",
+                                    "function": {
+                                        "name": "gestionar_archivo",
+                                        "arguments": {"accion": "listar", "ruta": ""},
+                                    },
+                                },
+                            ],
+                            done=True,
+                        )
+                    ],
+                    [StreamChunk(content="Diagnóstico completado sin anomalías.", done=True)],
+                ]
+            )
+            try:
+                brain = JasperBrain(memory=mem, config=cfg, ollama_client=fake, session_id="ep1")
+                res = brain.procesar_turno("Revisa estado y lista el workspace")
+                self.assertEqual(res.metrics["tool_calls_count"], 2)
+                episodes = mem.listar_episodios()
+                self.assertEqual(len(episodes), 1)
+                self.assertIn("estado_sistema", episodes[0]["tags"])
+                self.assertIn("gestionar_archivo", episodes[0]["tags"])
+                self.assertEqual(episodes[0]["outcome"], "completed")
+            finally:
+                mem.cerrar()
+
+    def test_recovery_hint_injected_and_skipped_on_security_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = JasperConfig(db_path=root / "m.db", workspace_dir=root / "ws")
+            mem = JasperMemory(cfg.db_path)
+            fake = _FakeOllamaClient(
+                [
+                    # Turno 1: archivo inexistente -> debe recibir hint de recuperación en ronda 2
+                    [
+                        StreamChunk(
+                            tool_calls=[
+                                {
+                                    "type": "function",
+                                    "function": {
+                                        "name": "gestionar_archivo",
+                                        "arguments": {"accion": "leer", "ruta": "no_existe_123.py"},
+                                    },
+                                }
+                            ],
+                            done=True,
+                        )
+                    ],
+                    [StreamChunk(content="Ruta corregida.", done=True)],
+                    # Turno 2: sobrescritura protegida -> bloqueo de seguridad, SIN hint
+                    [
+                        StreamChunk(
+                            tool_calls=[
+                                {
+                                    "type": "function",
+                                    "function": {
+                                        "name": "parchear_archivo",
+                                        "arguments": {
+                                            "ruta": "src/pipeline.cpp",
+                                            "buscar": "  std::vector<TelemetryFrame> buffer_;\n}\n\nint main()",
+                                            "reemplazar": "  std::vector<TelemetryFrame> buffer_;\n};\n\nint main()",
+                                        },
+                                    },
+                                }
+                            ],
+                            done=True,
+                        )
+                    ],
+                    [StreamChunk(content="Esperando confirmación explícita.", done=True)],
+                ]
+            )
+            try:
+                brain = JasperBrain(memory=mem, config=cfg, ollama_client=fake, session_id="rec1")
+                brain.procesar_turno("Lee no_existe_123.py")
+                round2_msgs = fake.calls[1]["messages"]
+                tool_msgs_1 = [m for m in round2_msgs if m.get("role") == "tool"]
+                self.assertTrue(tool_msgs_1)
+                self.assertIn("[Sugerencia interna de recuperación]:", tool_msgs_1[-1]["content"])
+
+                # Segundo turno: bloqueo de seguridad (parchear_archivo tiene 1 ocurrencia)
+                res_blk = brain.procesar_turno("Parchea pipeline.cpp")
+                self.assertIsNotNone(res_blk.pending_confirmation)
+                # En fake.calls[3] está la ronda posterior al bloqueo
+                round2_blk_msgs = fake.calls[3]["messages"]
+                tool_msgs_2 = [m for m in round2_blk_msgs if m.get("role") == "tool"]
+                self.assertIn("bloqueado_por_protocolo_de_seguridad", tool_msgs_2[-1]["content"])
+                self.assertNotIn("[Sugerencia interna de recuperación]:", tool_msgs_2[-1]["content"])
+            finally:
+                mem.cerrar()
+
 
 if __name__ == "__main__":
     unittest.main()

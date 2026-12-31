@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import platform
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -284,14 +286,52 @@ SYSTEM_PROMPT = """Eres J.A.S.P.E.R. (Joint Analytical System for Perception, Ex
 - Para interacciones GUI tras una captura, usa coordenadas normalizadas [0..1000] si el parámetro lo indica."""
 
 
+_DIAS_SEMANA_ES = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
+
+
+def _format_runtime_context(
+    workspace_dir: Path | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Genera un bloque compacto con reloj local/UTC, sistema operativo y workspace activo."""
+    if now is None:
+        local_now = datetime.now().astimezone()
+        utc_now = local_now.astimezone(timezone.utc)
+    else:
+        if now.tzinfo is None:
+            local_now = now.replace(tzinfo=timezone.utc)
+        else:
+            local_now = now
+        utc_now = local_now.astimezone(timezone.utc)
+
+    dia_es = _DIAS_SEMANA_ES[local_now.weekday()]
+    lines = [
+        "\n## CONTEXTO OPERATIVO ACTUAL",
+        (
+            f"- Fecha/hora local: {local_now.strftime('%Y-%m-%d %H:%M')} ({dia_es}) | "
+            f"UTC: {utc_now.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+        ),
+        f"- Sistema operativo: {platform.system()} {platform.release()} ({platform.machine()})",
+    ]
+    if workspace_dir is not None:
+        lines.append(f"- Workspace activo: {workspace_dir}")
+    return "\n".join(lines)
+
+
 def build_system_prompt(
     memory_facts: list[dict[str, Any]] | None = None,
     session_summary: str = "",
     proactive_alerts: list[dict[str, Any]] | None = None,
     voice_mode: bool = False,
+    include_runtime_context: bool = True,
+    workspace_dir: Path | None = None,
+    now: datetime | None = None,
 ) -> str:
     """Construye el prompt de sistema enriquecido con contexto dinámico de memoria y alertas."""
     parts = [SYSTEM_PROMPT]
+
+    if include_runtime_context:
+        parts.append(_format_runtime_context(workspace_dir=workspace_dir, now=now))
 
     if session_summary.strip():
         parts.append(f"\n## RESUMEN DE SESIÓN PREVIA\n{session_summary.strip()}")

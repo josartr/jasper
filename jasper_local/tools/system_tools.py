@@ -5,11 +5,13 @@ import json
 import os
 import platform
 import shutil
+import socket
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 from core.policy import RiskLevel
 from modules.vision import capturar_pantalla_meta, map_normalized_coords
@@ -302,6 +304,142 @@ def _write_unicode_gui(pyautogui_mod: Any, text: str) -> None:
         pyautogui_mod.write(text.encode("ascii", errors="ignore").decode("ascii"), interval=0.015)
 
 
+def _parse_proc_net_tcp(path: str, is_ipv6: bool = False) -> list[dict[str, Any]]:
+    ports: list[dict[str, Any]] = []
+    if not os.path.isfile(path):
+        return ports
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh.readlines()[1:]:
+                cols = line.split()
+                if len(cols) < 4 or cols[3] != "0A":
+                    continue
+                local_addr = cols[1]
+                if ":" not in local_addr:
+                    continue
+                ip_hex, port_hex = local_addr.rsplit(":", 1)
+                port = int(port_hex, 16)
+                if is_ipv6:
+                    ip = "::" if ip_hex == "0" * 32 else "::1" if ip_hex.endswith("00000001") else "ipv6"
+                else:
+                    try:
+                        octets = [str(int(ip_hex[i : i + 2], 16)) for i in (6, 4, 2, 0)]
+                        ip = ".".join(octets)
+                    except (ValueError, IndexError):
+                        ip = "0.0.0.0"
+                ports.append({"port": port, "ip": ip, "pid": None})
+    except OSError:
+        return ports
+    return ports
+
+
+def _read_listening_ports(limit: int = 20) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    try:
+        import psutil  # type: ignore
+
+        try:
+            for conn in psutil.net_connections(kind="inet"):
+                if getattr(conn, "status", "") != "LISTEN" or not conn.laddr:
+                    continue
+                entries.append(
+                    {
+                        "port": int(conn.laddr.port),
+                        "ip": str(conn.laddr.ip),
+                        "pid": conn.pid,
+                    }
+                )
+        except (psutil.AccessDenied, PermissionError, OSError):
+            entries = []
+    except ImportError:
+        entries = []
+
+    if not entries:
+        entries.extend(_parse_proc_net_tcp("/proc/net/tcp", is_ipv6=False))
+        entries.extend(_parse_proc_net_tcp("/proc/net/tcp6", is_ipv6=True))
+
+    seen: set[tuple[int, str]] = set()
+    unique: list[dict[str, Any]] = []
+    for item in sorted(entries, key=lambda e: (e["port"], e["ip"])):
+        key = (int(item["port"]), str(item["ip"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    return unique[:limit]
+
+
+def collect_network_diagnostics(
+    ollama_host: str = "http://127.0.0.1:11434",
+    check_host: str = "",
+) -> dict[str, Any]:
+    """Recolecta diagnóstico de red local de solo lectura sin ejecutar shell externo."""
+    hostname = socket.gethostname() or "localhost"
+    local_ips: list[str] = []
+    try:
+        _, _, ips = socket.gethostbyname_ex(hostname)
+        for ip in ips:
+            if ip and ip not in local_ips:
+                local_ips.append(ip)
+    except OSError:
+        pass
+    if not local_ips:
+        local_ips = ["127.0.0.1"]
+
+    parsed = urlsplit(ollama_host or "http://127.0.0.1:11434")
+    ollama_target_host = parsed.hostname or "127.0.0.1"
+    ollama_target_port = parsed.port or (443 if parsed.scheme == "https" else 11434)
+    t0 = time.monotonic()
+    ollama_info: dict[str, Any] = {
+        "host": ollama_host,
+        "reachable": False,
+        "latency_ms": None,
+    }
+    try:
+        with socket.create_connection((ollama_target_host, ollama_target_port), timeout=1.0):
+            ollama_info["reachable"] = True
+            ollama_info["latency_ms"] = _round2((time.monotonic() - t0) * 1000.0)
+    except OSError as exc:
+        ollama_info["error"] = str(exc)
+
+    result: dict[str, Any] = {
+        "hostname": hostname,
+        "local_ips": local_ips,
+        "ollama": ollama_info,
+        "listening_ports": _read_listening_ports(limit=20),
+    }
+
+    host_dns = (check_host or "").strip()
+    if host_dns:
+        if len(host_dns) > 253 or any(ch.isspace() or ord(ch) < 32 for ch in host_dns):
+            result["dns_check"] = {
+                "host": host_dns[:80],
+                "resolved": False,
+                "error": "Nombre de host inválido para consulta DNS.",
+            }
+        else:
+            try:
+                infos = socket.getaddrinfo(host_dns, None)
+                addrs: list[str] = []
+                for info in infos:
+                    addr = str(info[4][0])
+                    if addr not in addrs:
+                        addrs.append(addr)
+                result["dns_check"] = {
+                    "host": host_dns,
+                    "resolved": True,
+                    "addresses": addrs[:10],
+                }
+            except OSError as exc:
+                result["dns_check"] = {
+                    "host": host_dns,
+                    "resolved": False,
+                    "error": str(exc),
+                }
+
+    return result
+
+
 def register_system_tools(registry: Any) -> None:
     def estado_sistema(args: dict[str, Any], ctx: ToolContext) -> str:
         snap = collect_telemetry_snapshot(process_limit=5)
@@ -320,6 +458,12 @@ def register_system_tools(registry: Any) -> None:
         limite = max(1, min(20, int(args.get("limite") or 8)))
         snap = collect_telemetry_snapshot(process_limit=limite)
         return json.dumps({"procesos": snap["processes"]}, ensure_ascii=False)
+
+    def diagnostico_red(args: dict[str, Any], ctx: ToolContext) -> str:
+        ollama_host = getattr(ctx.config, "ollama_host", "http://127.0.0.1:11434") if ctx.config else "http://127.0.0.1:11434"
+        host_dns = str(args.get("host_dns") or "")
+        diag = collect_network_diagnostics(ollama_host=ollama_host, check_host=host_dns)
+        return json.dumps(diag, ensure_ascii=False)
 
     def abrir_programa(args: dict[str, Any], ctx: ToolContext) -> str:
         nombre = str(args.get("nombre") or "").lower().strip()
@@ -505,6 +649,19 @@ def register_system_tools(registry: Any) -> None:
                 "required": [],
             },
             handler=inspeccionar_procesos,
+            risk_level=RiskLevel.READ_ONLY,
+        ),
+        ToolSpec(
+            name="diagnostico_red",
+            description="Diagnóstico de red local de solo lectura: hostname, IPs, disponibilidad/latencia de Ollama, puertos en escucha y resolución DNS opcional.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "host_dns": {"type": "string", "description": "Nombre de host opcional para verificar resolución DNS."},
+                },
+                "required": [],
+            },
+            handler=diagnostico_red,
             risk_level=RiskLevel.READ_ONLY,
         ),
         ToolSpec(

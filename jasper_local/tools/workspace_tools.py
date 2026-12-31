@@ -672,6 +672,74 @@ def _build_handlers(workspace_root: Path) -> list[ToolSpec]:
         except Exception as exc:
             return f"Error ejecutando '{rel}': {exc}"
 
+    def consultar_proyecto(args: dict[str, Any], ctx: ToolContext) -> str:
+        consulta = str(args.get("consulta") or "").strip()
+        try:
+            limite = max(1, min(10, int(args.get("limite") or 5)))
+        except (TypeError, ValueError):
+            limite = 5
+        if not consulta:
+            return "Especifica una consulta técnica para buscar en el proyecto."
+
+        if ctx.memory is not None and hasattr(ctx.memory, "buscar_workspace"):
+            resultados = ctx.memory.buscar_workspace(root, consulta, limite=limite)
+        else:
+            tokens = [t.lower() for t in re.findall(r"[0-9A-Za-zÁÉÍÓÚáéíóúÑñÜü_]+", consulta) if len(t) >= 2]
+            scored: list[tuple[float, dict[str, Any]]] = []
+            skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "build"}
+            skip_exts = {
+                ".pyc", ".pyo", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+                ".pdf", ".zip", ".tar", ".gz", ".db", ".sqlite", ".gguf",
+                ".bin", ".exe", ".dll", ".so",
+            }
+            if root.exists():
+                for p in sorted(root.rglob("*")):
+                    if not p.is_file():
+                        continue
+                    rel_parts = p.relative_to(root).parts
+                    if any(part.startswith(".") or part in skip_dirs for part in rel_parts):
+                        continue
+                    if p.suffix.lower() in skip_exts:
+                        continue
+                    try:
+                        if p.stat().st_size > 256 * 1024:
+                            continue
+                        raw_head = p.read_bytes()[:1024]
+                        if b"\x00" in raw_head:
+                            continue
+                        lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    except OSError:
+                        continue
+                    if not lines:
+                        continue
+                    rel = str(p.relative_to(root)).replace("\\", "/")
+                    step = 32
+                    for start in range(0, len(lines), step):
+                        block_lines = lines[start : start + 40]
+                        content = "\n".join(block_lines)
+                        haystack = f"{rel}\n{content}".lower()
+                        score = sum(haystack.count(tok) for tok in tokens) if tokens else haystack.count(consulta.lower())
+                        if score > 0:
+                            scored.append(
+                                (
+                                    float(score),
+                                    {
+                                        "path": rel,
+                                        "start_line": start + 1,
+                                        "end_line": start + len(block_lines),
+                                        "snippet": content[:480],
+                                        "score": round(float(score), 4),
+                                    },
+                                )
+                            )
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            resultados = [item for _, item in scored[:limite]]
+
+        return json.dumps(
+            {"consulta": consulta, "total": len(resultados), "coincidencias": resultados},
+            ensure_ascii=False,
+        )
+
     return [
         ToolSpec(
             name="gestionar_archivo",
@@ -720,6 +788,21 @@ def _build_handlers(workspace_root: Path) -> list[ToolSpec]:
             handler=buscar_en_codigo,
             risk_level=RiskLevel.READ_ONLY,
             required=["patron"],
+        ),
+        ToolSpec(
+            name="consultar_proyecto",
+            description="Búsqueda semántica/léxica incremental (RAG local SQLite FTS5) sobre el código y documentación de workspace/.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "consulta": {"type": "string", "description": "Pregunta o términos técnicos a localizar en el proyecto."},
+                    "limite": {"type": "integer", "description": "Máximo de fragmentos relevantes (1-10, defecto 5)."},
+                },
+                "required": ["consulta"],
+            },
+            handler=consultar_proyecto,
+            risk_level=RiskLevel.READ_ONLY,
+            required=["consulta"],
         ),
         ToolSpec(
             name="analizar_sintaxis",

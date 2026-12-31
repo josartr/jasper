@@ -125,6 +125,89 @@ class ToolsTests(unittest.TestCase):
             len(json.dumps(full_schemas, ensure_ascii=False)),
         )
 
+        # Nuevas categorías Bloque 2: red y proyecto/arquitectura
+        net_tools = self.registry.select_tools_for_query("qué puertos están abiertos en red", mode="smart")
+        self.assertIn("diagnostico_red", _names(net_tools))
+
+        rag_tools = self.registry.select_tools_for_query("en qué archivo está la arquitectura del proyecto", mode="smart")
+        self.assertIn("consultar_proyecto", _names(rag_tools))
+
+    def test_relative_reminder_and_validation(self) -> None:
+        import json
+        from datetime import datetime, timedelta, timezone
+        from core.memory import JasperMemory
+
+        mem = JasperMemory(self.cfg.db_path)
+        ctx = ToolContext(session_id="rem1", policy=self.policy, memory=mem, config=self.cfg)
+        handler = self.registry.get("gestionar_recordatorio").handler
+        try:
+            before = datetime.now(timezone.utc)
+            raw = handler({"accion": "crear", "titulo": "Compilar firmware", "en_minutos": 45}, ctx)
+            data = json.loads(raw)
+            self.assertTrue(data["creado"])
+            due_dt = datetime.fromisoformat(data["recordatorio"]["due_at"])
+            delta_min = (due_dt - before).total_seconds() / 60.0
+            self.assertGreaterEqual(delta_min, 43.0)
+            self.assertLessEqual(delta_min, 47.0)
+
+            bad_min = handler({"accion": "crear", "titulo": "Inválido", "en_minutos": -5}, ctx)
+            self.assertIn("en_minutos", bad_min)
+
+            bad_iso = handler({"accion": "crear", "titulo": "Inválido", "fecha_iso": "no-es-fecha"}, ctx)
+            self.assertIn("inválido", bad_iso.lower())
+
+            naive_raw = handler({"accion": "crear", "titulo": "UTC", "fecha_iso": "2027-01-15T12:00:00"}, ctx)
+            naive_data = json.loads(naive_raw)
+            self.assertTrue(naive_data["recordatorio"]["due_at"].endswith("+00:00"))
+            self.assertEqual(
+                datetime.fromisoformat(naive_data["recordatorio"]["due_at"]),
+                datetime(2027, 1, 15, 12, 0, tzinfo=timezone.utc),
+            )
+            self.assertGreaterEqual(timedelta(minutes=45), timedelta(minutes=1))
+        finally:
+            mem.cerrar()
+
+    def test_consultar_proyecto_fts5_incremental_and_fallback(self) -> None:
+        import json
+        from core.memory import JasperMemory
+
+        mem = JasperMemory(self.cfg.db_path)
+        ctx = ToolContext(session_id="rag1", policy=self.policy, memory=mem, config=self.cfg)
+        handler = self.registry.get("consultar_proyecto").handler
+        try:
+            res = json.loads(handler({"consulta": "IngestionPipeline"}, ctx))
+            self.assertGreaterEqual(res["total"], 1)
+            self.assertEqual(res["coincidencias"][0]["path"], "src/pipeline.cpp")
+
+            # Agregar archivo nuevo -> indexación incremental lo detecta automáticamente
+            new_file = self.ws / "docs" / "arquitectura.md"
+            new_file.parent.mkdir(parents=True, exist_ok=True)
+            new_file.write_text("# Arquitectura\nEl bus quantico gestiona telemetria orbital.\n", encoding="utf-8")
+
+            res2 = json.loads(handler({"consulta": "quantico orbital"}, ctx))
+            self.assertGreaterEqual(res2["total"], 1)
+            self.assertEqual(res2["coincidencias"][0]["path"], "docs/arquitectura.md")
+
+            # Fallback sin JasperMemory
+            res_fb = json.loads(handler({"consulta": "Thresholds"}, self.ctx))
+            self.assertGreaterEqual(res_fb["total"], 1)
+            self.assertEqual(res_fb["coincidencias"][0]["path"], "scripts/monitor.py")
+        finally:
+            mem.cerrar()
+
+    def test_diagnostico_red_read_only(self) -> None:
+        import json
+
+        handler = self.registry.get("diagnostico_red").handler
+        raw = handler({"host_dns": "localhost"}, self.ctx)
+        data = json.loads(raw)
+        self.assertIn("hostname", data)
+        self.assertIsInstance(data["local_ips"], list)
+        self.assertIn("reachable", data["ollama"])
+        self.assertIsInstance(data["listening_ports"], list)
+        self.assertTrue(data["dns_check"]["resolved"])
+        self.assertEqual(data["dns_check"]["host"], "localhost")
+
 
 if __name__ == "__main__":
     unittest.main()

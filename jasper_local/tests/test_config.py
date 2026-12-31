@@ -37,6 +37,23 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             JasperConfig(tool_selection_mode="invalid")
 
+    def test_build_system_prompt_runtime_context(self) -> None:
+        from datetime import datetime, timezone
+        from pathlib import Path
+
+        fixed = datetime(2026, 5, 14, 15, 30, tzinfo=timezone.utc)
+        ws = Path("/tmp/jasper-ws-test")
+        with_ctx = build_system_prompt(workspace_dir=ws, now=fixed)
+        self.assertIn("CONTEXTO OPERATIVO ACTUAL", with_ctx)
+        self.assertIn("2026-05-14 15:30", with_ctx)
+        self.assertIn("jueves", with_ctx)
+        self.assertIn("Sistema operativo:", with_ctx)
+        self.assertIn(str(ws), with_ctx)
+
+        without_ctx = build_system_prompt(include_runtime_context=False, workspace_dir=ws, now=fixed)
+        self.assertNotIn("CONTEXTO OPERATIVO ACTUAL", without_ctx)
+        self.assertNotIn(str(ws), without_ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

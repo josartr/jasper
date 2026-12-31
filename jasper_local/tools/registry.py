@@ -30,8 +30,16 @@ _TOOL_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "yaml", "parche", "parchear", "edita", "editar", "corrige", "corregir",
             "busca", "buscar", "grep", "sintaxis", "error", "bug", "log", "build",
             "compila", "compilar", "ejecuta", "ejecutar", "test", "prueba", "workspace",
+            "proyecto", "arquitectura", "donde", "funcion", "clase", "modulo", "readme", "config",
         ),
-        ("parchear_archivo", "buscar_en_codigo", "analizar_sintaxis", "ejecutar_python"),
+        ("parchear_archivo", "buscar_en_codigo", "consultar_proyecto", "analizar_sintaxis", "ejecutar_python"),
+    ),
+    (
+        (
+            "red", "network", "puerto", "puertos", "port", "ports", "dns", "conexion",
+            "conectividad", "localhost", "ip", "internet", "socket", "ping", "latencia", "ollama",
+        ),
+        ("diagnostico_red",),
     ),
     (
         (

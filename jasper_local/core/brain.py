@@ -106,6 +106,38 @@ def _build_compact_summary(previous_summary: str, dropped_messages: list[dict[st
     return combined[-900:]
 
 
+def _build_recovery_hint(
+    tool_name: str,
+    result: str,
+    trace_status: str,
+    available_tools: list[str],
+) -> str:
+    """Genera una sugerencia interna breve ante errores recuperables (nunca ante bloqueos de seguridad)."""
+    if trace_status == "blocked" or "bloqueado_por_protocolo_de_seguridad" in (result or ""):
+        return ""
+    low = (result or "").lower()
+    hint = ""
+    if "herramienta no registrada" in low:
+        names = ", ".join(available_tools)
+        hint = f"La herramienta '{tool_name}' no existe. Usa únicamente herramientas disponibles: {names}."
+    elif (
+        "faltan parámetros requeridos" in low
+        or "acción inválida" in low
+        or "no reconocida" in low
+    ):
+        hint = f"Corrige los argumentos requeridos para '{tool_name}' y reintenta una sola vez."
+    elif "archivo no encontrado" in low or "ruta no encontrada" in low:
+        hint = "Usa gestionar_archivo(accion='listar', ruta='') o consultar_proyecto para ubicar la ruta real antes de reintentar."
+    elif "no se encontró el fragmento exacto" in low or ("aparece " in low and " veces en " in low):
+        hint = "Lee el archivo con gestionar_archivo(accion='leer', ruta=...) y reintenta parchear_archivo con un bloque exacto y único."
+    elif "exit code:" in low and "exit code: 0" not in low:
+        hint = "Diagnostica la causa raíz en STDERR, corrige el archivo o comando si procede y verifica nuevamente."
+
+    if not hint:
+        return ""
+    return f"\n[Sugerencia interna de recuperación]: {hint}"
+
+
 class JasperBrain:
     """Orquesta razonamiento multimodal, streaming, herramientas, memoria y seguridad."""
 
@@ -205,6 +237,7 @@ class JasperBrain:
             session_summary=summary,
             proactive_alerts=alerts,
             voice_mode=voice_mode,
+            workspace_dir=self.config.workspace_dir,
         )
         if self.historial and self.historial[0].get("role") == "system":
             self.historial[0] = {"role": "system", "content": prompt}
@@ -486,10 +519,21 @@ class JasperBrain:
                     tool_traces.append(trace_item)
                     yield self._emit("tool_result", trace_item)
 
+                    tool_content_for_llm = resultado
+                    if not loop_detected:
+                        recovery_hint = _build_recovery_hint(
+                            tool_name=tool_name,
+                            result=resultado,
+                            trace_status=trace_status,
+                            available_tools=self.registry.names(),
+                        )
+                        if recovery_hint:
+                            tool_content_for_llm = resultado + recovery_hint
+
                     tool_msg = {
                         "role": "tool",
                         "tool_name": tool_name,
-                        "content": resultado,
+                        "content": tool_content_for_llm,
                     }
                     self.historial.append(tool_msg)
                     turnos_del_ciclo.append(tool_msg)
@@ -543,6 +587,33 @@ class JasperBrain:
             thinking=thinking_full or None,
             metrics=metrics.to_dict(),
         )
+
+        if (
+            metrics.tool_calls_count >= 2
+            and pending_confirmation is None
+            and not any(
+                "bucle detectado" in str(t.get("summary") or "").lower()
+                for t in tool_traces
+            )
+        ):
+            unique_tools = list(
+                dict.fromkeys(str(t.get("name") or "") for t in tool_traces if t.get("name"))
+            )
+            ep_title = entrada_usuario.strip()[:80] or "Tarea autónoma completada"
+            ep_summary = (
+                f"Herramientas: {', '.join(unique_tools[:6])}. "
+                f"Resultado: {final_text.strip()[:220]}"
+            )
+            try:
+                self.memory.guardar_episodio(
+                    session_id=self.session_id,
+                    title=ep_title,
+                    summary=ep_summary,
+                    outcome="completed",
+                    tags=unique_tools[:6],
+                )
+            except Exception as exc:
+                logger.debug("No se pudo guardar episodio automático: %s", exc)
 
         if self.config.enable_training_logs:
             try:

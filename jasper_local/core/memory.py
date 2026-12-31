@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sqlite3
 import threading
@@ -10,6 +11,13 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+_WS_SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "build"}
+_WS_SKIP_EXTS = {
+    ".pyc", ".pyo", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+    ".pdf", ".zip", ".tar", ".gz", ".db", ".sqlite", ".gguf",
+    ".bin", ".exe", ".dll", ".so",
+}
 
 
 def _utc_now() -> str:
@@ -40,16 +48,17 @@ class JasperMemory:
     Gestiona 3 niveles de memoria y estado operativo en SQLite WAL:
       1. Sesiones y mensajes con resúmenes compactados (memoria de trabajo).
       2. Hechos semánticos con FTS5 + embeddings locales opcionales (largo plazo).
-      3. Episodios, auditoría inmutable, recordatorios y alertas proactivas.
+      3. Episodios, auditoría inmutable, recordatorios, alertas proactivas y RAG de workspace.
     """
 
-    SCHEMA_VERSION = 2
+    SCHEMA_VERSION = 3
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._fts_enabled = False
+        self._ws_fts_enabled = False
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._inicializar_esquema()
@@ -241,6 +250,65 @@ class JasperMemory:
                 )
                 """
             )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS workspace_chunks (
+                    id TEXT PRIMARY KEY,
+                    workspace_root TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    mtime REAL NOT NULL,
+                    start_line INTEGER NOT NULL,
+                    end_line INTEGER NOT NULL,
+                    content TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_ws_chunks_root_path
+                ON workspace_chunks(workspace_root, rel_path)
+                """
+            )
+
+            if self._fts_enabled:
+                try:
+                    self._conn.execute(
+                        """
+                        CREATE VIRTUAL TABLE IF NOT EXISTS workspace_chunks_fts USING fts5(
+                            chunk_id UNINDEXED,
+                            rel_path,
+                            content
+                        )
+                        """
+                    )
+                    self._conn.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS trg_ws_chunks_ai AFTER INSERT ON workspace_chunks BEGIN
+                            INSERT INTO workspace_chunks_fts(chunk_id, rel_path, content)
+                            VALUES (new.id, new.rel_path, new.content);
+                        END
+                        """
+                    )
+                    self._conn.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS trg_ws_chunks_ad AFTER DELETE ON workspace_chunks BEGIN
+                            DELETE FROM workspace_chunks_fts WHERE chunk_id = old.id;
+                        END
+                        """
+                    )
+                    self._conn.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS trg_ws_chunks_au AFTER UPDATE ON workspace_chunks BEGIN
+                            DELETE FROM workspace_chunks_fts WHERE chunk_id = old.id;
+                            INSERT INTO workspace_chunks_fts(chunk_id, rel_path, content)
+                            VALUES (new.id, new.rel_path, new.content);
+                        END
+                        """
+                    )
+                    self._ws_fts_enabled = True
+                except sqlite3.OperationalError:
+                    self._ws_fts_enabled = False
 
             self._conn.execute(
                 """
@@ -864,6 +932,247 @@ class JasperMemory:
                 (alert_id,),
             )
             return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # RAG local incremental sobre workspace/ (SQLite FTS5)
+    # ------------------------------------------------------------------
+    def sincronizar_workspace(
+        self,
+        workspace_root: Path,
+        chunk_lines: int = 40,
+        overlap: int = 8,
+        max_file_bytes: int = 256 * 1024,
+    ) -> dict[str, int]:
+        """Indexa incrementalmente archivos de texto en workspace/ según mtime."""
+        root = Path(workspace_root).resolve()
+        if not root.exists():
+            return {
+                "indexed_files": 0,
+                "unchanged_files": 0,
+                "removed_files": 0,
+                "total_chunks": 0,
+            }
+
+        root_str = str(root)
+        real_root = Path(os.path.realpath(root))
+        step = max(1, chunk_lines - overlap)
+
+        with self._lock:
+            existing_rows = self._conn.execute(
+                "SELECT rel_path, MAX(mtime) AS mtime FROM workspace_chunks WHERE workspace_root = ? GROUP BY rel_path",
+                (root_str,),
+            ).fetchall()
+            existing_mtimes: dict[str, float] = {
+                str(r["rel_path"]): float(r["mtime"]) for r in existing_rows
+            }
+
+        seen_paths: set[str] = set()
+        indexed_files = 0
+        unchanged_files = 0
+        pending_deletes: list[str] = []
+        pending_inserts: list[tuple[str, str, str, float, int, int, str]] = []
+
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            try:
+                rel_parts = path.relative_to(root).parts
+            except ValueError:
+                continue
+            if any(part.startswith(".") or part in _WS_SKIP_DIRS for part in rel_parts):
+                continue
+            if path.suffix.lower() in _WS_SKIP_EXTS:
+                continue
+
+            try:
+                real_target = Path(os.path.realpath(path))
+                if real_target != real_root and not real_target.is_relative_to(real_root):
+                    continue
+                st = path.stat()
+            except OSError:
+                continue
+            if st.st_size > max_file_bytes:
+                continue
+
+            rel_path = str(path.relative_to(root)).replace("\\", "/")
+            seen_paths.add(rel_path)
+
+            prev_mtime = existing_mtimes.get(rel_path)
+            if prev_mtime is not None and abs(prev_mtime - st.st_mtime) <= 1e-3:
+                unchanged_files += 1
+                continue
+
+            try:
+                with path.open("rb") as fh:
+                    if b"\x00" in fh.read(1024):
+                        continue
+                content = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+
+            if prev_mtime is not None:
+                pending_deletes.append(rel_path)
+
+            lines = content.splitlines()
+            if lines:
+                for start in range(0, len(lines), step):
+                    block = lines[start : start + chunk_lines]
+                    chunk_text = "\n".join(block).strip()
+                    if not chunk_text:
+                        continue
+                    pending_inserts.append(
+                        (
+                            str(uuid.uuid4()),
+                            root_str,
+                            rel_path,
+                            float(st.st_mtime),
+                            start + 1,
+                            start + len(block),
+                            chunk_text,
+                        )
+                    )
+            indexed_files += 1
+
+        removed_paths = [rp for rp in existing_mtimes if rp not in seen_paths]
+
+        with self._lock, self._conn:
+            for rp in removed_paths + pending_deletes:
+                self._conn.execute(
+                    "DELETE FROM workspace_chunks WHERE workspace_root = ? AND rel_path = ?",
+                    (root_str, rp),
+                )
+            if pending_inserts:
+                self._conn.executemany(
+                    """
+                    INSERT INTO workspace_chunks(
+                        id, workspace_root, rel_path, mtime, start_line, end_line, content
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    pending_inserts,
+                )
+            total_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM workspace_chunks WHERE workspace_root = ?",
+                (root_str,),
+            ).fetchone()
+            total_chunks = int(total_row["cnt"]) if total_row else 0
+
+        return {
+            "indexed_files": indexed_files,
+            "unchanged_files": unchanged_files,
+            "removed_files": len(removed_paths),
+            "total_chunks": total_chunks,
+        }
+
+    def buscar_workspace(
+        self,
+        workspace_root: Path,
+        query: str,
+        limite: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Busca fragmentos relevantes de workspace/ usando FTS5 BM25 con fallback LIKE."""
+        clean_query = (query or "").strip()
+        if not clean_query:
+            return []
+        root_str = str(Path(workspace_root).resolve())
+        self.sincronizar_workspace(workspace_root)
+
+        results: list[dict[str, Any]] = []
+        with self._lock:
+            fts_q = _sanitize_fts_query(clean_query)
+            if self._ws_fts_enabled and fts_q:
+                try:
+                    rows = self._conn.execute(
+                        """
+                        SELECT wc.rel_path, wc.start_line, wc.end_line, wc.content,
+                               bm25(workspace_chunks_fts) AS rank
+                        FROM workspace_chunks_fts
+                        JOIN workspace_chunks wc ON wc.id = workspace_chunks_fts.chunk_id
+                        WHERE wc.workspace_root = ? AND workspace_chunks_fts MATCH ?
+                        ORDER BY rank
+                        LIMIT ?
+                        """,
+                        (root_str, fts_q, limite),
+                    ).fetchall()
+                    for idx, row in enumerate(rows):
+                        score = max(0.01, 1.0 / (1.0 + idx * 0.25))
+                        results.append(
+                            {
+                                "path": row["rel_path"],
+                                "start_line": int(row["start_line"]),
+                                "end_line": int(row["end_line"]),
+                                "snippet": str(row["content"])[:480],
+                                "score": round(score, 4),
+                            }
+                        )
+                except sqlite3.OperationalError:
+                    results = []
+
+            if not results:
+                tokens = [
+                    t.lower()
+                    for t in re.findall(r"[0-9A-Za-zÁÉÍÓÚáéíóúÑñÜü_]+", clean_query)
+                    if len(t) >= 2
+                ]
+                if tokens:
+                    clauses = " OR ".join(
+                        "(LOWER(rel_path) LIKE ? OR LOWER(content) LIKE ?)"
+                        for _ in tokens[:8]
+                    )
+                    params: list[Any] = [root_str]
+                    for tok in tokens[:8]:
+                        pat = f"%{tok}%"
+                        params.extend([pat, pat])
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT rel_path, start_line, end_line, content
+                        FROM workspace_chunks
+                        WHERE workspace_root = ? AND ({clauses})
+                        LIMIT ?
+                        """,
+                        tuple(params + [max(limite * 4, 20)]),
+                    ).fetchall()
+                    scored: list[tuple[float, dict[str, Any]]] = []
+                    for row in rows:
+                        haystack = f"{row['rel_path']}\n{row['content']}".lower()
+                        sc = float(sum(haystack.count(tok) for tok in tokens))
+                        if sc > 0:
+                            scored.append(
+                                (
+                                    sc,
+                                    {
+                                        "path": row["rel_path"],
+                                        "start_line": int(row["start_line"]),
+                                        "end_line": int(row["end_line"]),
+                                        "snippet": str(row["content"])[:480],
+                                        "score": round(sc, 4),
+                                    },
+                                )
+                            )
+                    scored.sort(key=lambda pair: pair[0], reverse=True)
+                    results = [item for _, item in scored[:limite]]
+                else:
+                    pat = f"%{clean_query.lower()}%"
+                    rows = self._conn.execute(
+                        """
+                        SELECT rel_path, start_line, end_line, content
+                        FROM workspace_chunks
+                        WHERE workspace_root = ? AND (LOWER(rel_path) LIKE ? OR LOWER(content) LIKE ?)
+                        LIMIT ?
+                        """,
+                        (root_str, pat, pat, limite),
+                    ).fetchall()
+                    for row in rows:
+                        results.append(
+                            {
+                                "path": row["rel_path"],
+                                "start_line": int(row["start_line"]),
+                                "end_line": int(row["end_line"]),
+                                "snippet": str(row["content"])[:480],
+                                "score": 0.5,
+                            }
+                        )
+
+        return results[:limite]
 
     def cerrar(self) -> None:
         with self._lock:

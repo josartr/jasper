@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from core.policy import RiskLevel
@@ -66,11 +67,41 @@ def register_memory_tools(registry: Any) -> None:
         accion = str(args.get("accion") or "listar").lower().strip()
         if accion == "crear":
             titulo = str(args.get("titulo") or "").strip()
+            raw_minutos = args.get("en_minutos")
             fecha_iso = str(args.get("fecha_iso") or "").strip()
             detalles = str(args.get("detalles") or "").strip()
-            if not titulo or not fecha_iso:
-                return "Para crear un recordatorio indica 'titulo' y 'fecha_iso' (ej. 2026-12-31T18:00:00+00:00)."
-            item = ctx.memory.crear_recordatorio(titulo, fecha_iso, detalles)
+            if not titulo:
+                return "Para crear un recordatorio indica 'titulo' y 'en_minutos' o 'fecha_iso'."
+
+            due_iso = ""
+            if raw_minutos is not None and str(raw_minutos).strip() != "":
+                try:
+                    minutos = float(raw_minutos)
+                except (TypeError, ValueError):
+                    return "El parámetro 'en_minutos' debe ser numérico (ej. 30 o 60)."
+                if not (0 < minutos <= 525600):
+                    return "El parámetro 'en_minutos' debe estar entre >0 y 525600 (1 año)."
+                due_iso = (
+                    datetime.now(timezone.utc) + timedelta(minutes=minutos)
+                ).replace(microsecond=0).isoformat()
+            elif fecha_iso:
+                try:
+                    parsed_dt = datetime.fromisoformat(fecha_iso.replace("Z", "+00:00"))
+                except ValueError:
+                    return (
+                        f"Formato inválido para 'fecha_iso': '{fecha_iso}'. "
+                        "Usa ISO-8601 (ej. 2026-12-31T18:00:00+00:00) o 'en_minutos'."
+                    )
+                if parsed_dt.tzinfo is None:
+                    parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                due_iso = parsed_dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+            else:
+                return (
+                    "Para crear un recordatorio indica 'en_minutos' (preferible para tiempos relativos) "
+                    "o 'fecha_iso' (ej. 2026-12-31T18:00:00+00:00)."
+                )
+
+            item = ctx.memory.crear_recordatorio(titulo, due_iso, detalles)
             return json.dumps({"creado": True, "recordatorio": item}, ensure_ascii=False)
         if accion == "listar":
             return json.dumps({"recordatorios": ctx.memory.listar_recordatorios()}, ensure_ascii=False)
@@ -123,12 +154,13 @@ def register_memory_tools(registry: Any) -> None:
     registry.register(
         ToolSpec(
             name="gestionar_recordatorio",
-            description="Crea, lista, completa o elimina recordatorios persistentes monitoreados por el daemon proactivo.",
+            description="Crea, lista, completa o elimina recordatorios persistentes monitoreados por el daemon proactivo. Soporta en_minutos (relativo) o fecha_iso (UTC).",
             parameters={
                 "type": "object",
                 "properties": {
                     "accion": {"type": "string", "enum": ["crear", "listar", "completar", "eliminar"]},
                     "titulo": {"type": "string", "description": "Título del recordatorio."},
+                    "en_minutos": {"type": "number", "description": "Minutos desde ahora para programar el recordatorio (preferible a calcular fecha_iso manualmente)."},
                     "fecha_iso": {"type": "string", "description": "Fecha/hora ISO-8601 UTC."},
                     "detalles": {"type": "string", "description": "Detalles adicionales."},
                     "id": {"type": "string", "description": "ID del recordatorio para completar/eliminar."},
