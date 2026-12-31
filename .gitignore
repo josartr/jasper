@@ -5,4 +5,16 @@ coverage/
 .DS_Store
 *.log
 .env*
-!.env.example
+!**/.env.example
+
+# Python & local runtime artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*.db
+*.gguf
+jasper_local/training/raw_logs.jsonl
+jasper_local/training/dataset_final.jsonl
+jasper_local/training/Modelfile
+jasper-workspace/
+
