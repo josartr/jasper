@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -168,16 +169,25 @@ class JasperBrain:
         self.memory.limpiar_sesion(self.session_id)
         self.historial = [{"role": "system", "content": SYSTEM_PROMPT}]
 
-    def _select_model(self, voice_mode: bool, has_image: bool) -> str:
-        """Enruta opcionalmente turnos ligeros de voz sin imagen al fast_model."""
-        if (
-            voice_mode
-            and not has_image
-            and self.config.fast_model
-            and self.config.fast_model != self.model
-        ):
-            return self.config.fast_model
-        return self.model
+    def warmup(self, async_bg: bool = False) -> bool:
+        """Precarga el modelo único en RAM/VRAM sin generar tokens."""
+        warmup_fn = getattr(self.client, "warmup_model", None)
+        if not callable(warmup_fn):
+            return False
+
+        def _do_warmup() -> bool:
+            try:
+                return bool(warmup_fn(self.model, keep_alive=self.config.keep_alive))
+            except Exception as exc:
+                logger.debug("Warmup omitido: %s", exc)
+                return False
+
+        if async_bg:
+            threading.Thread(
+                target=_do_warmup, daemon=True, name="jasper-warmup"
+            ).start()
+            return True
+        return _do_warmup()
 
     def _refresh_system_prompt(self, user_query: str, voice_mode: bool) -> None:
         """Enriquece el system prompt con memoria semántica relevante y alertas activas."""
@@ -274,6 +284,7 @@ class JasperBrain:
         modo_voz: bool = False,
         image_base64: str | None = None,
         image_path: str | None = None,
+        think: bool | None = None,
     ) -> Iterator[AgentEvent]:
         """
         Ejecuta un turno agéntico completo emitiendo eventos incrementales:
@@ -283,10 +294,11 @@ class JasperBrain:
         started = time.monotonic()
         first_token_at: float | None = None
         has_image = bool(image_base64 or image_path)
-        active_model = self._select_model(modo_voz, has_image)
+        active_model = self.model
+        effective_think = self.config.think_by_default if think is None else bool(think)
         metrics = TurnMetrics(model=active_model, had_image=has_image, voice_mode=modo_voz)
 
-        yield self._emit("status", {"state": "thinking", "model": active_model})
+        yield self._emit("status", {"state": "thinking", "model": active_model, "think": effective_think})
 
         # Actualizar título automático de la sesión en el primer turno
         if self.memory.contar_mensajes(self.session_id) == 0:
@@ -315,7 +327,13 @@ class JasperBrain:
             self.session_id, "user", contenido_usuario, has_image=has_image
         )
 
-        ollama_tools = self.registry.to_ollama_tools()
+        use_smart = self.config.tool_selection_mode == "smart"
+        ollama_tools = self.registry.select_tools_for_query(
+            entrada_usuario,
+            mode=self.config.tool_selection_mode,
+            has_image=has_image,
+            compact=use_smart,
+        )
         turnos_del_ciclo: list[dict[str, Any]] = []
         tool_traces: list[dict[str, Any]] = []
         pending_confirmation: dict[str, Any] | None = None
@@ -336,8 +354,10 @@ class JasperBrain:
                     keep_alive=self.config.keep_alive,
                     options={
                         "num_ctx": self.config.num_ctx,
+                        "num_predict": self.config.num_predict,
                         "temperature": self.config.temperature,
                     },
+                    think=effective_think,
                 ):
                     if chunk.thinking:
                         round_thinking.append(chunk.thinking)
@@ -554,6 +574,7 @@ class JasperBrain:
         modo_voz: bool = False,
         image_base64: str | None = None,
         image_path: str | None = None,
+        think: bool | None = None,
     ) -> TurnResult:
         """Ejecuta un turno completo y devuelve TurnResult estructurado."""
         final_payload: dict[str, Any] = {}
@@ -565,6 +586,7 @@ class JasperBrain:
             modo_voz=modo_voz,
             image_base64=image_base64,
             image_path=image_path,
+            think=think,
         ):
             if event.type == "done":
                 final_payload = event.payload

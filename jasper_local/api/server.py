@@ -45,6 +45,7 @@ class ChatRequest(BaseModel):
     voice_mode: bool = False
     image_base64: str | None = None
     model: str | None = None
+    think: bool | None = None
 
 
 class SessionCreateRequest(BaseModel):
@@ -174,6 +175,8 @@ def create_app(
     async def lifespan(_app: FastAPI):
         if start_background_daemon:
             proactive.start()
+            if cfg.warmup_on_start:
+                br.warmup(async_bg=True)
         try:
             yield
         finally:
@@ -226,6 +229,8 @@ def create_app(
             "models": models,
             "proactiveEnabled": cfg.proactive_enabled,
             "toolsCount": len(br.registry.names()),
+            "toolSelectionMode": cfg.tool_selection_mode,
+            "thinkByDefault": cfg.think_by_default,
             "authRequired": bool(cfg.api_token),
         }
 
@@ -274,6 +279,7 @@ def create_app(
             req.prompt,
             modo_voz=req.voice_mode,
             image_base64=req.image_base64,
+            think=req.think,
         )
         return {
             "session_id": req.session_id,
@@ -297,6 +303,7 @@ def create_app(
                 req.prompt,
                 modo_voz=req.voice_mode,
                 image_base64=req.image_base64,
+                think=req.think,
             ):
                 yield f"data: {json.dumps(ev.to_dict(), ensure_ascii=False)}\n\n"
 
@@ -333,6 +340,7 @@ def create_app(
                     continue
                 voice_mode = bool(raw.get("voice_mode", False))
                 image_base64 = raw.get("image_base64")
+                think_override = raw.get("think") if isinstance(raw.get("think"), bool) else None
                 model_override = raw.get("model")
                 if model_override and isinstance(model_override, str):
                     br.model = model_override.strip()
@@ -343,6 +351,7 @@ def create_app(
                         prompt,
                         modo_voz=voice_mode,
                         image_base64=image_base64,
+                        think=think_override,
                     ):
                         pass
 

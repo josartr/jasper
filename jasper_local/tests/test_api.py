@@ -107,6 +107,8 @@ class ApiTests(unittest.TestCase):
                 health = json.loads(raw)
                 self.assertTrue(health["ollamaOnline"])
                 self.assertTrue(health["authRequired"])
+                self.assertEqual(health["toolSelectionMode"], "smart")
+                self.assertFalse(health["thinkByDefault"])
 
                 # Endpoint protegido sin token -> 401
                 st, _, _ = asyncio.run(_asgi_request(app, "GET", "/api/telemetry"))
@@ -136,19 +138,20 @@ class ApiTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertEqual(json.loads(raw)["facts"][0]["id"], fact_id)
 
-                # Streaming SSE
+                # Streaming SSE con think=True
                 st, raw, hdrs = asyncio.run(
                     _asgi_request(
                         app,
                         "POST",
                         "/api/chat/stream",
-                        body={"session_id": "web-1", "prompt": "Estado"},
+                        body={"session_id": "web-1", "prompt": "Estado", "think": True},
                         headers=auth,
                     )
                 )
                 self.assertEqual(st, 200)
                 self.assertIn("text/event-stream", hdrs.get("content-type", ""))
                 text = raw.decode("utf-8")
+                self.assertIn('"think": true', text)
                 self.assertIn('"type": "token"', text)
                 self.assertIn("Sistemas ", text)
                 self.assertIn('"type": "done"', text)

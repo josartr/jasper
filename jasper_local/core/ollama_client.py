@@ -198,6 +198,27 @@ class OllamaClient:
                 raise RuntimeError(f"Ollama no responde en {self.host}: {exc}") from exc
         raise RuntimeError(f"Fallo conectando con Ollama en {self.host}: {last_exc}")
 
+    def warmup_model(
+        self, model_name: str, keep_alive: str = "15m", timeout: float = 120.0
+    ) -> bool:
+        """Precarga el modelo en RAM/VRAM sin generar tokens para evitar timeouts en frío."""
+        try:
+            with self._open_json(
+                "POST",
+                "/api/chat",
+                payload={
+                    "model": model_name,
+                    "messages": [],
+                    "keep_alive": keep_alive,
+                    "stream": False,
+                },
+                timeout=timeout,
+            ) as resp:
+                resp.read()
+            return True
+        except Exception:
+            return False
+
     def unload_model(self, model_name: str, timeout: float = 15.0) -> None:
         """Descarga un modelo de RAM/VRAM enviando keep_alive=0 (silencioso ante error)."""
         try:

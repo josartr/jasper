@@ -26,6 +26,17 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("RAM 90%", prompt)
         self.assertIn("MODO VOZ ACTIVO", prompt)
 
+    def test_single_model_defaults_and_tool_selection_validation(self) -> None:
+        cfg = JasperConfig()
+        self.assertFalse(hasattr(cfg, "fast_model"))
+        self.assertFalse(cfg.think_by_default)
+        self.assertTrue(cfg.warmup_on_start)
+        self.assertEqual(cfg.tool_selection_mode, "smart")
+        self.assertEqual(cfg.num_predict, 1024)
+        self.assertEqual(JasperConfig(tool_selection_mode="ALL").tool_selection_mode, "all")
+        with self.assertRaises(ValueError):
+            JasperConfig(tool_selection_mode="invalid")
+
 
 if __name__ == "__main__":
     unittest.main()

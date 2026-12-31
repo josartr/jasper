@@ -84,6 +84,47 @@ class ToolsTests(unittest.TestCase):
         res = self.registry.get("ejecutar_python").handler({"ruta_script": "scripts/monitor.py"}, self.ctx)
         self.assertIn("JASPER_ALLOW_PYTHON_EXECUTION=true", res)
 
+    def test_smart_tool_selection_and_compact_schemas(self) -> None:
+        import json
+
+        def _names(schemas):
+            return {s["function"]["name"] for s in schemas}
+
+        # Consulta genérica -> solo core set (4 herramientas)
+        core = self.registry.select_tools_for_query("hola, resumeme este concepto", mode="smart")
+        self.assertEqual(
+            _names(core),
+            {"estado_sistema", "gestionar_archivo", "buscar_memoria", "guardar_memoria"},
+        )
+
+        # Categoría git
+        git_tools = self.registry.select_tools_for_query("revisa el estado de git y diff", mode="smart")
+        self.assertIn("gestionar_git", _names(git_tools))
+        self.assertIn("ejecutar_comando", _names(git_tools))
+
+        # Categoría código
+        code_tools = self.registry.select_tools_for_query("corrige el bug en pipeline.cpp", mode="smart")
+        self.assertIn("parchear_archivo", _names(code_tools))
+        self.assertIn("analizar_sintaxis", _names(code_tools))
+
+        # Categoría recordatorios
+        rem_tools = self.registry.select_tools_for_query("crea un recordatorio para mañana", mode="smart")
+        self.assertIn("gestionar_recordatorio", _names(rem_tools))
+
+        # Visión activada por flag has_image
+        vis_tools = self.registry.select_tools_for_query("qué ves aquí", mode="smart", has_image=True)
+        self.assertIn("capturar_pantalla", _names(vis_tools))
+        self.assertIn("accion_gui", _names(vis_tools))
+
+        # mode='all' devuelve todas y compact=True es estrictamente más pequeño
+        full_schemas = self.registry.to_ollama_tools(compact=False)
+        all_compact = self.registry.select_tools_for_query("cualquier cosa", mode="all", compact=True)
+        self.assertEqual(len(all_compact), len(full_schemas))
+        self.assertLess(
+            len(json.dumps(all_compact, ensure_ascii=False)),
+            len(json.dumps(full_schemas, ensure_ascii=False)),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,17 +71,20 @@ def _resolve_path(raw_path: str) -> Path:
 class JasperConfig(BaseModel):
     """Configuración validada de J.A.S.P.E.R. v2 (100% local)."""
 
-    # Modelo y conexión Ollama
+    # Modelo único y conexión Ollama
     model: str = Field(default="qwen3-vl:8b")
-    fast_model: str = Field(default="")
     embedding_model: str = Field(default="nomic-embed-text")
     ollama_host: str = Field(default="http://127.0.0.1:11434")
     ollama_timeout_sec: float = Field(default=180.0, ge=5.0, le=600.0)
     num_ctx: int = Field(default=8192, ge=512, le=131072)
+    num_predict: int = Field(default=1024, ge=64, le=8192)
     temperature: float = Field(default=0.25, ge=0.0, le=2.0)
     keep_alive: str = Field(default="15m")
+    think_by_default: bool = Field(default=False)
+    warmup_on_start: bool = Field(default=True)
 
     # Contexto y ejecución agéntica
+    tool_selection_mode: str = Field(default="smart")
     max_images_in_history: int = Field(default=2, ge=0, le=10)
     max_history_messages: int = Field(default=24, ge=4, le=200)
     max_tool_rounds: int = Field(default=8, ge=1, le=20)
@@ -141,6 +144,14 @@ class JasperConfig(BaseModel):
             raise ValueError("JASPER_MODEL no puede estar vacío.")
         return cleaned
 
+    @field_validator("tool_selection_mode")
+    @classmethod
+    def _validate_tool_selection_mode(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in {"smart", "all"}:
+            raise ValueError('JASPER_TOOL_SELECTION debe ser "smart" o "all".')
+        return cleaned
+
     @field_validator("ollama_host")
     @classmethod
     def _validate_ollama_host(cls, value: str) -> str:
@@ -193,13 +204,16 @@ def load_config() -> JasperConfig:
     """Construye JasperConfig leyendo las variables de entorno actuales."""
     cfg = JasperConfig(
         model=os.getenv("JASPER_MODEL", "qwen3-vl:8b"),
-        fast_model=os.getenv("JASPER_FAST_MODEL", "").strip(),
         embedding_model=os.getenv("JASPER_EMBEDDING_MODEL", "nomic-embed-text").strip(),
         ollama_host=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434"),
         ollama_timeout_sec=_env_float("OLLAMA_TIMEOUT_SEC", 180.0),
         num_ctx=_env_int("JASPER_NUM_CTX", 8192),
+        num_predict=_env_int("JASPER_NUM_PREDICT", 1024),
         temperature=_env_float("JASPER_TEMPERATURE", 0.25),
         keep_alive=os.getenv("JASPER_KEEP_ALIVE", "15m"),
+        think_by_default=_env_bool("JASPER_THINK", False),
+        warmup_on_start=_env_bool("JASPER_WARMUP_ON_START", True),
+        tool_selection_mode=os.getenv("JASPER_TOOL_SELECTION", "smart"),
         max_images_in_history=_env_int("JASPER_MAX_IMAGES_IN_HISTORY", 2),
         max_history_messages=_env_int("JASPER_MAX_HISTORY_MESSAGES", 24),
         max_tool_rounds=_env_int("JASPER_MAX_TOOL_ROUNDS", 8),

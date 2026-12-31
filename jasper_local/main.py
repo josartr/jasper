@@ -99,11 +99,16 @@ def _run_interactive(args: argparse.Namespace) -> int:
         mcp_manager.shutdown()
         return 1
 
+    if CONFIG.warmup_on_start:
+        brain.warmup(async_bg=True)
+
     daemon.start()
+    think_activo = CONFIG.think_by_default
     print(
         f"En línea. Motor: {args.modelo} | Modo: {modo_actual} | Sesión: {args.sesion} | "
-        f"Tools: {len(registry.names())} (MCP: {mcp_count})\n"
-        "Comandos: /voz, /handsfree, /texto, /estado, /memoria, /recordatorios, /tools, /limpiar, salir\n"
+        f"Tools: {len(registry.names())} ({CONFIG.tool_selection_mode}, MCP: {mcp_count}) | "
+        f"Think: {'on' if think_activo else 'off'}\n"
+        "Comandos: /voz, /handsfree, /texto, /profundo, /estado, /memoria, /recordatorios, /tools, /limpiar, salir\n"
     )
 
     if modo_actual in {"voz", "handsfree"}:
@@ -113,6 +118,7 @@ def _run_interactive(args: argparse.Namespace) -> int:
     try:
         while True:
             usando_voz = False
+            turno_think: bool | None = None
             if modo_actual == "handsfree":
                 if voice is None:
                     voice = VoiceInterface()
@@ -147,7 +153,16 @@ def _run_interactive(args: argparse.Namespace) -> int:
                     brain.reiniciar_sesion()
                     print("J.A.S.P.E.R.: Historial de sesión reiniciado.")
                     continue
-                if tecla:
+                if tecla == "/profundo":
+                    think_activo = not think_activo
+                    print(f"J.A.S.P.E.R.: Razonamiento profundo {'activado' if think_activo else 'desactivado'}.")
+                    continue
+                if tecla.startswith("/profundo "):
+                    entrada = tecla[len("/profundo ") :].strip()
+                    if not entrada:
+                        continue
+                    turno_think = True
+                elif tecla:
                     entrada = tecla
                 else:
                     entrada = voice.escuchar().strip()
@@ -179,7 +194,16 @@ def _run_interactive(args: argparse.Namespace) -> int:
                     brain.reiniciar_sesion()
                     print("J.A.S.P.E.R.: Historial de sesión reiniciado.")
                     continue
-                if entrada == "/estado":
+                if entrada == "/profundo":
+                    think_activo = not think_activo
+                    print(f"J.A.S.P.E.R.: Razonamiento profundo {'activado' if think_activo else 'desactivado'}.")
+                    continue
+                if entrada.startswith("/profundo "):
+                    entrada = entrada[len("/profundo ") :].strip()
+                    if not entrada:
+                        continue
+                    turno_think = True
+                elif entrada == "/estado":
                     entrada = "Ejecuta estado_sistema y dame un resumen técnico breve."
                 elif entrada == "/memoria":
                     facts = memory.listar_hechos(limite=15)
@@ -202,7 +226,12 @@ def _run_interactive(args: argparse.Namespace) -> int:
             # Streaming en consola y síntesis TTS frase por frase en modo voz
             print("\nJ.A.S.P.E.R.: ", end="", flush=True)
             tts_buffer = ""
-            for event in brain.procesar_turno_stream(entrada, modo_voz=usando_voz):
+            effective_think = think_activo if turno_think is None else turno_think
+            for event in brain.procesar_turno_stream(
+                entrada,
+                modo_voz=usando_voz,
+                think=effective_think,
+            ):
                 if event.type == "token":
                     delta = str(event.payload.get("delta") or "")
                     print(delta, end="", flush=True)

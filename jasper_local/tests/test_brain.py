@@ -119,6 +119,55 @@ class BrainTests(unittest.TestCase):
             finally:
                 mem.cerrar()
 
+    def test_single_model_think_num_predict_smart_tools_and_warmup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = JasperConfig(
+                db_path=root / "m.db",
+                workspace_dir=root / "ws",
+                model="jasper-qwen3-vl",
+                think_by_default=False,
+                tool_selection_mode="smart",
+                num_predict=512,
+            )
+            mem = JasperMemory(cfg.db_path)
+            warmed: list[str] = []
+
+            class _WarmFake(_FakeOllamaClient):
+                def warmup_model(self, model_name: str, keep_alive: str = "15m") -> bool:
+                    warmed.append(f"{model_name}:{keep_alive}")
+                    return True
+
+            fake = _WarmFake(
+                [
+                    [StreamChunk(content="Ok.", done=True, eval_count=2)],
+                    [StreamChunk(content="Pensado.", done=True, eval_count=2)],
+                ]
+            )
+            try:
+                brain = JasperBrain(memory=mem, config=cfg, ollama_client=fake, session_id="single")
+                self.assertTrue(brain.warmup(async_bg=False))
+                self.assertEqual(warmed, ["jasper-qwen3-vl:15m"])
+
+                # En modo voz usa el mismo modelo único, think=False y solo core tools
+                res1 = brain.procesar_turno("¿estás ahí?", modo_voz=True)
+                self.assertEqual(res1.model_used, "jasper-qwen3-vl")
+                call1 = fake.calls[0]
+                self.assertEqual(call1["model"], "jasper-qwen3-vl")
+                self.assertFalse(call1["think"])
+                self.assertEqual(call1["options"]["num_predict"], 512)
+                self.assertEqual(len(call1["tools"]), 4)
+
+                # Override explícito think=True + categoría git
+                res2 = brain.procesar_turno("revisa git status", think=True)
+                self.assertEqual(res2.model_used, "jasper-qwen3-vl")
+                call2 = fake.calls[1]
+                self.assertTrue(call2["think"])
+                names2 = {t["function"]["name"] for t in call2["tools"]}
+                self.assertIn("gestionar_git", names2)
+            finally:
+                mem.cerrar()
+
 
 if __name__ == "__main__":
     unittest.main()
