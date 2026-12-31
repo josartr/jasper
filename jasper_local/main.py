@@ -1,4 +1,4 @@
-"""Punto de entrada principal de J.A.S.P.E.R. Local (Windows · Ollama qwen3-vl:8b)."""
+"""Punto de entrada unificado de J.A.S.P.E.R. v2 (CLI, Voz, Hands-Free y Web HUD API)."""
 from __future__ import annotations
 
 import argparse
@@ -6,74 +6,147 @@ import sys
 
 from config import CONFIG
 from core.brain import JasperBrain
+from core.events import AgentEvent, EventBus
+from core.logging_utils import setup_logging
 from core.memory import JasperMemory
-from modules.voice import VoiceInterface
+from core.policy import ConfirmationRequest, PolicyEngine
+from daemon.proactive import ProactiveDaemon
+from modules.voice import VoiceInterface, split_complete_sentences
+from tools import build_default_registry
+from tools.mcp_client import MCPClientManager
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="J.A.S.P.E.R. — Agente autónomo multimodal local (Ollama qwen3-vl:8b)"
+        description="J.A.S.P.E.R. v2 — Agente autónomo multimodal local"
     )
     parser.add_argument(
         "--modo",
-        choices=["texto", "voz"],
+        choices=["texto", "voz", "handsfree", "web"],
         default=CONFIG.default_mode,
-        help="Modo de interacción inicial (por defecto según .env).",
+        help="Modo de ejecución: texto, voz, handsfree o web (FastAPI + HUD).",
     )
     parser.add_argument(
         "--modelo",
         default=CONFIG.model,
-        help="Modelo de Ollama a utilizar (ej. qwen3-vl:8b o jasper-qwen3-vl).",
+        help="Modelo de Ollama (ej. qwen3-vl:8b o jasper-qwen3-vl).",
     )
     parser.add_argument(
         "--sesion",
         default="default",
         help="Identificador de sesión persistente en SQLite.",
     )
+    parser.add_argument("--host", default=CONFIG.api_host, help="Host para modo web.")
+    parser.add_argument("--port", type=int, default=CONFIG.api_port, help="Puerto para modo web.")
     return parser.parse_args()
 
 
-def main() -> int:
-    args = parse_args()
-    modo_actual = args.modo
+def _cli_confirmer(req: ConfirmationRequest) -> bool:
+    print("\n[PROTOCOLO DE SEGURIDAD :: CONFIRMACIÓN REQUERIDA]")
+    print(f"  Acción  : {req.actionLabel}")
+    print(f"  Riesgo  : {req.riskLevel.upper()} — {req.riskSummary}")
+    if req.affectedFiles:
+        print(f"  Archivos: {len(req.affectedFiles)}")
+    resp = input("  Escribe 'CONFIRMAR' para ejecutar: ").strip()
+    return resp == "CONFIRMAR"
 
+
+def _run_web_server(host: str, port: int) -> int:
+    import uvicorn
+
+    from api.server import create_app
+
+    print(f"En línea. J.A.S.P.E.R. Web API en http://{host}:{port}")
+    app = create_app()
+    uvicorn.run(app, host=host, port=port, log_level=CONFIG.log_level.lower())
+    return 0
+
+
+def _run_interactive(args: argparse.Namespace) -> int:
+    modo_actual = args.modo
     memory = JasperMemory(CONFIG.db_path)
-    brain = JasperBrain(memory=memory, model=args.modelo, session_id=args.sesion)
+    event_bus = EventBus()
+    policy = PolicyEngine(
+        audit_callback=memory.registrar_auditoria,
+        interactive_confirmer=_cli_confirmer,
+    )
+    registry = build_default_registry(CONFIG.workspace_dir)
+    mcp_manager = MCPClientManager(CONFIG.mcp_config_path)
+    mcp_count = mcp_manager.load_and_register(registry)
+
+    brain = JasperBrain(
+        memory=memory,
+        config=CONFIG,
+        policy=policy,
+        registry=registry,
+        event_bus=event_bus,
+        model=args.modelo,
+        session_id=args.sesion,
+    )
+    daemon = ProactiveDaemon(config=CONFIG, memory=memory, event_bus=event_bus)
     voice: VoiceInterface | None = None
 
+    def _on_proactive(event: AgentEvent) -> None:
+        if event.type == "proactive_alert":
+            sev = str(event.payload.get("severity", "info")).upper()
+            msg = event.payload.get("message", "")
+            print(f"\n  [ALERTA PROACTIVA · {sev}] {msg}")
+
+    event_bus.subscribe(_on_proactive)
+
     if not brain.verificar_ollama():
+        memory.cerrar()
+        mcp_manager.shutdown()
         return 1
 
+    daemon.start()
     print(
-        f"En línea. Motor: {args.modelo} | Modo: {modo_actual} | Sesión: {args.sesion}\n"
-        "Comandos rápidos: /voz, /texto, /limpiar, /estado, salir\n"
+        f"En línea. Motor: {args.modelo} | Modo: {modo_actual} | Sesión: {args.sesion} | "
+        f"Tools: {len(registry.names())} (MCP: {mcp_count})\n"
+        "Comandos: /voz, /handsfree, /texto, /estado, /memoria, /recordatorios, /tools, /limpiar, salir\n"
     )
 
-    if modo_actual == "voz":
+    if modo_actual in {"voz", "handsfree"}:
         voice = VoiceInterface()
         voice.hablar("En línea. Sistemas operativos.")
 
     try:
         while True:
             usando_voz = False
-
-            if modo_actual == "voz":
+            if modo_actual == "handsfree":
+                if voice is None:
+                    voice = VoiceInterface()
+                print(f"\n[Hands-free activo · di '{CONFIG.voice_wake_word}' o Ctrl+C para salir]")
+                resto = voice.esperar_activacion(CONFIG.voice_wake_word)
+                if resto:
+                    entrada = resto
+                else:
+                    voice.hablar("¿Orden?")
+                    entrada = voice.escuchar().strip()
+                if not entrada:
+                    continue
+                usando_voz = True
+                print(f"Arturo [Voz]: {entrada}")
+            elif modo_actual == "voz":
                 if voice is None:
                     voice = VoiceInterface()
                 tecla = input(
-                    "\n[Enter = grabar voz | escribe texto directo | /texto | salir]: "
+                    "\n[Enter = grabar voz | escribe texto | /texto | /handsfree | salir]: "
                 ).strip()
-                if tecla.lower() in ("salir", "exit", "quit"):
+                if tecla.lower() in {"salir", "exit", "quit"}:
                     break
                 if tecla == "/texto":
                     modo_actual = "texto"
                     print("J.A.S.P.E.R.: Cambiado a modo texto.")
                     continue
+                if tecla == "/handsfree":
+                    modo_actual = "handsfree"
+                    print("J.A.S.P.E.R.: Modo hands-free activado.")
+                    continue
                 if tecla == "/limpiar":
                     brain.reiniciar_sesion()
                     print("J.A.S.P.E.R.: Historial de sesión reiniciado.")
                     continue
-
                 if tecla:
                     entrada = tecla
                 else:
@@ -87,7 +160,7 @@ def main() -> int:
                 entrada = input("\nArturo: ").strip()
                 if not entrada:
                     continue
-                if entrada.lower() in ("salir", "exit", "quit"):
+                if entrada.lower() in {"salir", "exit", "quit"}:
                     break
                 if entrada == "/voz":
                     modo_actual = "voz"
@@ -96,26 +169,83 @@ def main() -> int:
                     print("J.A.S.P.E.R.: Modo voz activado.")
                     voice.hablar("Modo voz operativo.")
                     continue
+                if entrada == "/handsfree":
+                    modo_actual = "handsfree"
+                    if voice is None:
+                        voice = VoiceInterface()
+                    print("J.A.S.P.E.R.: Modo hands-free activado.")
+                    continue
                 if entrada == "/limpiar":
                     brain.reiniciar_sesion()
                     print("J.A.S.P.E.R.: Historial de sesión reiniciado.")
                     continue
                 if entrada == "/estado":
                     entrada = "Ejecuta estado_sistema y dame un resumen técnico breve."
+                elif entrada == "/memoria":
+                    facts = memory.listar_hechos(limite=15)
+                    print(f"\n[Memoria persistente: {len(facts)} hechos]")
+                    for f in facts:
+                        print(f"  - [{f['category']}] {f['content']}")
+                    continue
+                elif entrada == "/recordatorios":
+                    rems = memory.listar_recordatorios()
+                    print(f"\n[Recordatorios: {len(rems)}]")
+                    for r in rems:
+                        print(f"  - ({r['status']}) {r['due_at']} · {r['title']}")
+                    continue
+                elif entrada == "/tools":
+                    print(f"\n[Herramientas registradas: {len(registry.names())}]")
+                    for t in registry.list_metadata():
+                        print(f"  - {t['name']} [{t['riskLevel']}] ({t['source']})")
+                    continue
 
-            respuesta = brain.procesar_turno(entrada, modo_voz=usando_voz)
-            print(f"\nJ.A.S.P.E.R.: {respuesta}")
+            # Streaming en consola y síntesis TTS frase por frase en modo voz
+            print("\nJ.A.S.P.E.R.: ", end="", flush=True)
+            tts_buffer = ""
+            for event in brain.procesar_turno_stream(entrada, modo_voz=usando_voz):
+                if event.type == "token":
+                    delta = str(event.payload.get("delta") or "")
+                    print(delta, end="", flush=True)
+                    if usando_voz and voice is not None:
+                        tts_buffer += delta
+                        ready, tts_buffer = split_complete_sentences(tts_buffer)
+                        for sentence in ready:
+                            voice.hablar_oracion(sentence)
+                elif event.type == "tool_start":
+                    print(
+                        f"\n  [tool :: {event.payload.get('name')}({event.payload.get('args')})]",
+                        flush=True,
+                    )
+                elif event.type == "error":
+                    print(f"\n{event.payload.get('message')}", flush=True)
+                elif event.type == "done":
+                    metrics = event.payload.get("metrics") or {}
+                    tps = metrics.get("tokens_per_sec") or 0
+                    total_ms = metrics.get("total_ms") or 0
+                    print(f"\n  [{total_ms:.0f} ms | {tps} tok/s]", flush=True)
 
-            if usando_voz and voice is not None:
-                voice.hablar(respuesta)
+            if usando_voz and voice is not None and tts_buffer.strip():
+                voice.hablar_oracion(tts_buffer.strip())
 
     except KeyboardInterrupt:
         print("\nInterrupción recibida.")
     finally:
-        print("J.A.S.P.E.R.: Suspendiendo procesos. Intenta no romper nada mientras estoy fuera.")
+        daemon.stop()
+        if voice is not None:
+            voice.cerrar()
+        mcp_manager.shutdown()
         memory.cerrar()
+        print("J.A.S.P.E.R.: Suspendiendo procesos. Intenta no romper nada mientras estoy fuera.")
 
     return 0
+
+
+def main() -> int:
+    setup_logging(CONFIG.log_level, CONFIG.log_json)
+    args = parse_args()
+    if args.modo == "web":
+        return _run_web_server(args.host, args.port)
+    return _run_interactive(args)
 
 
 if __name__ == "__main__":

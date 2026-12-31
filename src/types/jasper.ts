@@ -37,10 +37,24 @@ export interface PendingConfirmation {
   createdAt: string;
 }
 
+export interface TurnMetrics {
+  model?: string;
+  ttft_ms?: number;
+  total_ms?: number;
+  prompt_tokens?: number;
+  eval_tokens?: number;
+  tokens_per_sec?: number;
+  tool_calls_count?: number;
+  rounds?: number;
+  had_image?: boolean;
+  voice_mode?: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  thinking?: string;
   timestamp: string;
   voiceInput?: boolean;
   image?: {
@@ -50,14 +64,17 @@ export interface ChatMessage {
   };
   toolTraces?: ToolExecutionTrace[];
   pendingConfirmation?: PendingConfirmation;
+  metrics?: TurnMetrics;
   error?: boolean;
 }
 
 export interface JasperSession {
   id: string;
   title: string;
+  summary?: string;
   createdAt: string;
   updatedAt: string;
+  messageCount?: number;
   messages: ChatMessage[];
 }
 
@@ -128,8 +145,110 @@ export interface AuditLogEntry {
   timestamp: string;
   sessionId: string;
   toolName: string;
+  riskLevel?: string;
   status: 'executed' | 'blocked' | 'confirmed' | 'cancelled' | 'error';
   argsSummary: string;
   resultSummary: string;
   durationMs: number;
+}
+
+export interface MemoryFact {
+  id: string;
+  category: string;
+  key: string;
+  content: string;
+  confidence: number;
+  source: string;
+  score?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReminderItem {
+  id: string;
+  title: string;
+  details: string;
+  due_at: string;
+  status: 'pending' | 'completed';
+  notified: number;
+  created_at: string;
+  completed_at?: string | null;
+}
+
+export interface ProactiveAlert {
+  id: string;
+  source: string;
+  severity: 'info' | 'warning' | 'critical';
+  message: string;
+  metric_key: string;
+  payload: Record<string, unknown>;
+  acknowledged: boolean;
+  created_at: string;
+}
+
+export interface TrainingLogEntry {
+  id: string;
+  timestamp: string;
+  session_id: string;
+  model: string;
+  approved: boolean;
+  rejected: boolean;
+  corrected_response: string | null;
+  has_image: boolean;
+  voice_mode: boolean;
+  messages: Array<{
+    role: string;
+    content: string;
+    tool_calls?: unknown[];
+    tool_name?: string;
+  }>;
+}
+
+export interface TrainingStats {
+  seedCount: number;
+  dpoSeedCount: number;
+  rawCount: number;
+  rawApproved: number;
+  rawRejected: number;
+  trainCompiledCount: number;
+  valCompiledCount: number;
+  evalCasesCount: number;
+  loggingEnabled: boolean;
+}
+
+export interface AgentStreamEvent {
+  type:
+    | 'status'
+    | 'thinking'
+    | 'token'
+    | 'tool_start'
+    | 'tool_result'
+    | 'confirmation_required'
+    | 'confirmation_resolved'
+    | 'proactive_alert'
+    | 'reminder_due'
+    | 'done'
+    | 'error';
+  session_id: string;
+  payload: Record<string, unknown>;
+  timestamp: string;
+}
+
+export interface OllamaModelTag {
+  name: string;
+  sizeGb: number;
+  parameterSize?: string;
+  quantization?: string;
+}
+
+export interface BackendHealth {
+  status: string;
+  version: string;
+  model: string;
+  ollamaOnline: boolean;
+  ollamaHost: string;
+  models: OllamaModelTag[];
+  proactiveEnabled: boolean;
+  toolsCount: number;
+  authRequired: boolean;
 }

@@ -41,19 +41,25 @@ python -m venv .venv
 .\\.venv\\Scripts\\Activate.ps1
 pip install -r requirements.txt
 Copy-Item .env.example .env
-python main.py`;
+# Modo CLI / voz hands-free:
+python main.py --modo texto
+# Modo Consola Web HUD unificada (FastAPI + WebSocket):
+python main.py --modo web`;
 
-const QLORA_STEPS = `# 1. En Windows: compilar dataset_final.jsonl (semilla + raw_logs.jsonl)
+const QLORA_STEPS = `# 1. Compilar dataset SFT (train/val estratificado) + DPO:
 python training/dataset_builder.py
 
-# 2. En Google Colab (GPU T4 16 GB gratuita) tras subir dataset_final.jsonl y train_qlora.py:
-pip install --no-deps unsloth "trl<0.15.0" peft accelerate bitsandbytes datasets
-python train_qlora.py --dataset dataset_final.jsonl --output-dir ./jasper_lora_out --export-gguf
+# 2. En Google Colab (GPU T4 / L4): abre training/jasper_qlora_colab.ipynb
+#    o ejecuta:
+python training/train_qlora.py --mode sft --dataset dataset_train.jsonl --val-dataset dataset_val.jsonl --export-gguf
 
-# 3. En Windows: importar GGUF q4_k_m a Ollama
+# 3. En Windows: importar GGUF q4_k_m + Modelfile generado automáticamente:
 cd jasper_local\\training
-Copy-Item Modelfile.template Modelfile
-ollama create jasper-qwen3-vl -f Modelfile`;
+ollama create jasper-qwen3-vl -f Modelfile
+
+# 4. Evaluar automáticamente base vs ajustado:
+cd ..
+python training/evaluate_ollama.py --model qwen3-vl:8b --compare-model jasper-qwen3-vl`;
 
 export function PythonOllamaView({
   ollamaUrl,

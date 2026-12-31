@@ -1,25 +1,86 @@
-"""Memoria persistente en SQLite para sesiones de J.A.S.P.E.R."""
+"""Memoria persistente jerárquica (SQLite WAL + FTS5 + embeddings híbridos) para J.A.S.P.E.R."""
 from __future__ import annotations
 
 import json
+import math
+import re
 import sqlite3
+import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def _sanitize_fts_query(query: str) -> str:
+    tokens = re.findall(r"[0-9A-Za-zÁÉÍÓÚáéíóúÑñÜü_]+", query or "")
+    tokens = [t for t in tokens if len(t) >= 2]
+    if not tokens:
+        return ""
+    return " OR ".join(f'"{t}"*' for t in tokens[:10])
+
+
 class JasperMemory:
-    """Gestiona el historial de mensajes y trazas en una base SQLite local."""
+    """
+    Gestiona 3 niveles de memoria y estado operativo en SQLite WAL:
+      1. Sesiones y mensajes con resúmenes compactados (memoria de trabajo).
+      2. Hechos semánticos con FTS5 + embeddings locales opcionales (largo plazo).
+      3. Episodios, auditoría inmutable, recordatorios y alertas proactivas.
+    """
+
+    SCHEMA_VERSION = 2
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path))
+        self._lock = threading.RLock()
+        self._fts_enabled = False
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._inicializar_esquema()
 
     def _inicializar_esquema(self) -> None:
-        with self._conn:
+        with self._lock, self._conn:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TEXT NOT NULL
+                )
+                """
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS messages (
@@ -30,10 +91,23 @@ class JasperMemory:
                     tool_name TEXT,
                     tool_calls_json TEXT,
                     has_image INTEGER NOT NULL DEFAULT 0,
+                    thinking TEXT,
+                    metrics_json TEXT,
                     created_at TEXT NOT NULL
                 )
                 """
             )
+
+            # Migración segura para bases de datos v1 existentes
+            existing_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            if "thinking" not in existing_cols:
+                self._conn.execute("ALTER TABLE messages ADD COLUMN thinking TEXT")
+            if "metrics_json" not in existing_cols:
+                self._conn.execute("ALTER TABLE messages ADD COLUMN metrics_json TEXT")
+
             self._conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_messages_session
@@ -41,6 +115,213 @@ class JasperMemory:
                 """
             )
 
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS facts (
+                    id TEXT PRIMARY KEY,
+                    category TEXT NOT NULL DEFAULT 'general',
+                    key TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    confidence REAL NOT NULL DEFAULT 1.0,
+                    source TEXT NOT NULL DEFAULT 'user',
+                    embedding_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_facts_cat_key
+                ON facts(category, key)
+                """
+            )
+
+            try:
+                self._conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
+                        fact_id UNINDEXED,
+                        category,
+                        key,
+                        content
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS trg_facts_ai AFTER INSERT ON facts BEGIN
+                        INSERT INTO facts_fts(fact_id, category, key, content)
+                        VALUES (new.id, new.category, new.key, new.content);
+                    END
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS trg_facts_ad AFTER DELETE ON facts BEGIN
+                        DELETE FROM facts_fts WHERE fact_id = old.id;
+                    END
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS trg_facts_au AFTER UPDATE ON facts BEGIN
+                        DELETE FROM facts_fts WHERE fact_id = old.id;
+                        INSERT INTO facts_fts(fact_id, category, key, content)
+                        VALUES (new.id, new.category, new.key, new.content);
+                    END
+                    """
+                )
+                self._fts_enabled = True
+            except sqlite3.OperationalError:
+                self._fts_enabled = False
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS episodes (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    outcome TEXT NOT NULL DEFAULT 'completed',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    risk_level TEXT NOT NULL DEFAULT 'read_only',
+                    status TEXT NOT NULL,
+                    args_summary TEXT NOT NULL,
+                    result_summary TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_audit_created
+                ON audit_log(created_at DESC)
+                """
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS reminders (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    details TEXT NOT NULL DEFAULT '',
+                    due_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    notified INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    completed_at TEXT
+                )
+                """
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS alerts (
+                    id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    metric_key TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    acknowledged INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO schema_migrations(version, applied_at)
+                VALUES (?, ?)
+                """,
+                (self.SCHEMA_VERSION, _utc_now()),
+            )
+
+    # ------------------------------------------------------------------
+    # Sesiones
+    # ------------------------------------------------------------------
+    def _ensure_session_row(self, session_id: str, title: str = "Nueva sesión local") -> None:
+        now = _utc_now()
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO sessions(id, title, summary, created_at, updated_at)
+            VALUES (?, ?, '', ?, ?)
+            """,
+            (session_id, title, now, now),
+        )
+
+    def crear_sesion(self, session_id: str | None = None, title: str = "Nueva sesión local") -> dict[str, Any]:
+        sid = session_id or str(uuid.uuid4())
+        now = _utc_now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO sessions(id, title, summary, created_at, updated_at)
+                VALUES (?, ?, '', ?, ?)
+                """,
+                (sid, title.strip() or "Nueva sesión local", now, now),
+            )
+            row = self._conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+        return dict(row) if row else {"id": sid, "title": title, "summary": "", "created_at": now, "updated_at": now}
+
+    def listar_sesiones(self, limite: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT s.id, s.title, s.summary, s.created_at, s.updated_at,
+                       COUNT(m.id) AS message_count
+                FROM sessions s
+                LEFT JOIN messages m ON m.session_id = s.id
+                GROUP BY s.id
+                ORDER BY s.updated_at DESC
+                LIMIT ?
+                """,
+                (limite,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def obtener_sesion(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        return dict(row) if row else None
+
+    def actualizar_titulo_sesion(self, session_id: str, title: str) -> None:
+        with self._lock, self._conn:
+            self._ensure_session_row(session_id)
+            self._conn.execute(
+                "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+                (title.strip()[:80] or "Sesión local", _utc_now(), session_id),
+            )
+
+    def actualizar_resumen_sesion(self, session_id: str, summary: str) -> None:
+        with self._lock, self._conn:
+            self._ensure_session_row(session_id)
+            self._conn.execute(
+                "UPDATE sessions SET summary = ?, updated_at = ? WHERE id = ?",
+                (summary.strip(), _utc_now(), session_id),
+            )
+
+    def eliminar_sesion(self, session_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+
+    # ------------------------------------------------------------------
+    # Mensajes (Memoria de trabajo)
+    # ------------------------------------------------------------------
     def guardar_mensaje(
         self,
         session_id: str,
@@ -49,15 +330,20 @@ class JasperMemory:
         tool_name: str | None = None,
         tool_calls: list[dict[str, Any]] | None = None,
         has_image: bool = False,
-    ) -> None:
-        now = datetime.now(timezone.utc).isoformat()
+        thinking: str | None = None,
+        metrics: dict[str, Any] | None = None,
+    ) -> int:
+        now = _utc_now()
         tool_calls_json = json.dumps(tool_calls, ensure_ascii=False) if tool_calls else None
-        with self._conn:
-            self._conn.execute(
+        metrics_json = json.dumps(metrics, ensure_ascii=False) if metrics else None
+        with self._lock, self._conn:
+            self._ensure_session_row(session_id)
+            cur = self._conn.execute(
                 """
                 INSERT INTO messages (
-                    session_id, role, content, tool_name, tool_calls_json, has_image, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    session_id, role, content, tool_name, tool_calls_json,
+                    has_image, thinking, metrics_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -66,23 +352,38 @@ class JasperMemory:
                     tool_name,
                     tool_calls_json,
                     1 if has_image else 0,
+                    thinking,
+                    metrics_json,
                     now,
                 ),
             )
+            self._conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                (now, session_id),
+            )
+            return int(cur.lastrowid or 0)
 
-    def cargar_historial(self, session_id: str, limite: int = 24) -> list[dict[str, Any]]:
-        """Recupera los últimos mensajes de texto de una sesión para reanudar contexto."""
-        cursor = self._conn.execute(
-            """
-            SELECT role, content, tool_name, tool_calls_json
-            FROM messages
-            WHERE session_id = ?
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (session_id, limite),
-        )
-        filas = list(reversed(cursor.fetchall()))
+    def cargar_historial(
+        self,
+        session_id: str,
+        limite: int = 24,
+        include_metadata: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Recupera los últimos mensajes respetando pares tool_call/tool."""
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                SELECT id, role, content, tool_name, tool_calls_json,
+                       has_image, thinking, metrics_json, created_at
+                FROM messages
+                WHERE session_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (session_id, limite),
+            )
+            filas = list(reversed(cursor.fetchall()))
+
         mensajes: list[dict[str, Any]] = []
         for fila in filas:
             msg: dict[str, Any] = {
@@ -96,12 +397,474 @@ class JasperMemory:
                     msg["tool_calls"] = json.loads(fila["tool_calls_json"])
                 except json.JSONDecodeError:
                     pass
+            if include_metadata:
+                msg["id"] = fila["id"]
+                msg["has_image"] = bool(fila["has_image"])
+                msg["created_at"] = fila["created_at"]
+                if fila["thinking"]:
+                    msg["thinking"] = fila["thinking"]
+                if fila["metrics_json"]:
+                    try:
+                        msg["metrics"] = json.loads(fila["metrics_json"])
+                    except json.JSONDecodeError:
+                        pass
             mensajes.append(msg)
+
+        # Evitar empezar con mensajes 'tool' huérfanos sin su assistant(tool_calls)
+        if not include_metadata:
+            while mensajes and mensajes[0].get("role") == "tool":
+                mensajes.pop(0)
         return mensajes
 
+    def contar_mensajes(self, session_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM messages WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
     def limpiar_sesion(self, session_id: str) -> None:
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            self._conn.execute(
+                "UPDATE sessions SET summary = '', updated_at = ? WHERE id = ?",
+                (_utc_now(), session_id),
+            )
+
+    # ------------------------------------------------------------------
+    # Memoria semántica a largo plazo (Facts + FTS5 + Embeddings)
+    # ------------------------------------------------------------------
+    def guardar_hecho(
+        self,
+        content: str,
+        category: str = "general",
+        key: str = "",
+        confidence: float = 1.0,
+        source: str = "user",
+        embedding: list[float] | None = None,
+    ) -> dict[str, Any]:
+        clean_content = content.strip()
+        if not clean_content:
+            raise ValueError("El contenido del hecho no puede estar vacío.")
+        clean_cat = category.strip().lower() or "general"
+        clean_key = key.strip().lower()
+        now = _utc_now()
+        emb_json = json.dumps(embedding) if embedding else None
+
+        with self._lock, self._conn:
+            existing = None
+            if clean_key:
+                existing = self._conn.execute(
+                    "SELECT id FROM facts WHERE category = ? AND key = ?",
+                    (clean_cat, clean_key),
+                ).fetchone()
+
+            if existing:
+                fact_id = existing["id"]
+                self._conn.execute(
+                    """
+                    UPDATE facts
+                    SET content = ?, confidence = ?, source = ?, embedding_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (clean_content, float(confidence), source, emb_json, now, fact_id),
+                )
+            else:
+                fact_id = str(uuid.uuid4())
+                self._conn.execute(
+                    """
+                    INSERT INTO facts(id, category, key, content, confidence, source, embedding_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (fact_id, clean_cat, clean_key, clean_content, float(confidence), source, emb_json, now, now),
+                )
+            row = self._conn.execute(
+                "SELECT id, category, key, content, confidence, source, created_at, updated_at FROM facts WHERE id = ?",
+                (fact_id,),
+            ).fetchone()
+        return dict(row)
+
+    def listar_hechos(self, category: str | None = None, limite: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            if category:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, category, key, content, confidence, source, created_at, updated_at
+                    FROM facts WHERE category = ?
+                    ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (category.strip().lower(), limite),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, category, key, content, confidence, source, created_at, updated_at
+                    FROM facts ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (limite,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def eliminar_hecho(self, fact_id: str) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
+            return cur.rowcount > 0
+
+    def buscar_hechos(
+        self,
+        query: str,
+        query_embedding: list[float] | None = None,
+        limite: int = 6,
+    ) -> list[dict[str, Any]]:
+        """Búsqueda híbrida: FTS5 BM25 + similitud coseno con embeddings si están disponibles."""
+        scores: dict[str, float] = {}
+        rows_by_id: dict[str, dict[str, Any]] = {}
+
+        with self._lock:
+            # 1) Búsqueda léxica FTS5
+            fts_q = _sanitize_fts_query(query)
+            if self._fts_enabled and fts_q:
+                try:
+                    fts_rows = self._conn.execute(
+                        """
+                        SELECT f.id, f.category, f.key, f.content, f.confidence, f.source,
+                               f.created_at, f.updated_at, bm25(facts_fts) AS rank
+                        FROM facts_fts
+                        JOIN facts f ON f.id = facts_fts.fact_id
+                        WHERE facts_fts MATCH ?
+                        ORDER BY rank
+                        LIMIT ?
+                        """,
+                        (fts_q, max(limite * 3, 15)),
+                    ).fetchall()
+                    for idx, row in enumerate(fts_rows):
+                        fid = row["id"]
+                        rows_by_id[fid] = {
+                            k: row[k]
+                            for k in ("id", "category", "key", "content", "confidence", "source", "created_at", "updated_at")
+                        }
+                        scores[fid] = scores.get(fid, 0.0) + (1.0 / (1.0 + idx * 0.25))
+                except sqlite3.OperationalError:
+                    pass
+
+            # 2) Fallback LIKE si FTS no devolvió coincidencias
+            if not rows_by_id and (query or "").strip():
+                pattern = f"%{query.strip()}%"
+                like_rows = self._conn.execute(
+                    """
+                    SELECT id, category, key, content, confidence, source, created_at, updated_at
+                    FROM facts
+                    WHERE content LIKE ? OR key LIKE ? OR category LIKE ?
+                    ORDER BY updated_at DESC
+                    LIMIT ?
+                    """,
+                    (pattern, pattern, pattern, limite * 2),
+                ).fetchall()
+                for idx, row in enumerate(like_rows):
+                    fid = row["id"]
+                    rows_by_id[fid] = dict(row)
+                    scores[fid] = scores.get(fid, 0.0) + (0.6 / (1.0 + idx * 0.2))
+
+            # 3) Re-ranking semántico con embeddings locales opcionales
+            if query_embedding:
+                emb_rows = self._conn.execute(
+                    """
+                    SELECT id, category, key, content, confidence, source,
+                           embedding_json, created_at, updated_at
+                    FROM facts WHERE embedding_json IS NOT NULL
+                    """
+                ).fetchall()
+                for row in emb_rows:
+                    try:
+                        vec = json.loads(row["embedding_json"])
+                        if not isinstance(vec, list):
+                            continue
+                        sim = _cosine_similarity(query_embedding, vec)
+                        if sim >= 0.25:
+                            fid = row["id"]
+                            if fid not in rows_by_id:
+                                rows_by_id[fid] = {
+                                    k: row[k]
+                                    for k in ("id", "category", "key", "content", "confidence", "source", "created_at", "updated_at")
+                                }
+                            scores[fid] = scores.get(fid, 0.0) + sim * 1.4
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+
+        ranked = sorted(rows_by_id.values(), key=lambda r: scores.get(r["id"], 0.0), reverse=True)
+        for item in ranked:
+            item["score"] = round(scores.get(item["id"], 0.0), 4)
+        return ranked[:limite]
+
+    # ------------------------------------------------------------------
+    # Episodios
+    # ------------------------------------------------------------------
+    def guardar_episodio(
+        self,
+        session_id: str,
+        title: str,
+        summary: str,
+        outcome: str = "completed",
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        ep_id = str(uuid.uuid4())
+        now = _utc_now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO episodes(id, session_id, title, summary, outcome, tags_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (ep_id, session_id, title.strip(), summary.strip(), outcome, json.dumps(tags or [], ensure_ascii=False), now),
+            )
+        return {
+            "id": ep_id,
+            "session_id": session_id,
+            "title": title.strip(),
+            "summary": summary.strip(),
+            "outcome": outcome,
+            "tags": tags or [],
+            "created_at": now,
+        }
+
+    def listar_episodios(self, limite: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM episodes ORDER BY created_at DESC LIMIT ?",
+                (limite,),
+            ).fetchall()
+        results = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["tags"] = json.loads(item.pop("tags_json", "[]"))
+            except json.JSONDecodeError:
+                item["tags"] = []
+            results.append(item)
+        return results
+
+    # ------------------------------------------------------------------
+    # Auditoría persistente
+    # ------------------------------------------------------------------
+    def registrar_auditoria(
+        self,
+        session_id: str,
+        tool_name: str,
+        status: str,
+        args_summary: str,
+        result_summary: str,
+        duration_ms: int = 0,
+        risk_level: str = "read_only",
+    ) -> dict[str, Any]:
+        entry_id = str(uuid.uuid4())
+        now = _utc_now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO audit_log(
+                    id, session_id, tool_name, risk_level, status,
+                    args_summary, result_summary, duration_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry_id,
+                    session_id,
+                    tool_name,
+                    risk_level,
+                    status,
+                    args_summary[:400],
+                    result_summary[:600],
+                    int(duration_ms),
+                    now,
+                ),
+            )
+        return {
+            "id": entry_id,
+            "timestamp": now,
+            "sessionId": session_id,
+            "toolName": tool_name,
+            "riskLevel": risk_level,
+            "status": status,
+            "argsSummary": args_summary[:400],
+            "resultSummary": result_summary[:600],
+            "durationMs": int(duration_ms),
+        }
+
+    def listar_auditoria(
+        self,
+        limite: int = 150,
+        status: str | None = None,
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = []
+        params: list[Any] = []
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+        if session_id:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limite)
+
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM audit_log {where} ORDER BY created_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "timestamp": r["created_at"],
+                "sessionId": r["session_id"],
+                "toolName": r["tool_name"],
+                "riskLevel": r["risk_level"],
+                "status": r["status"],
+                "argsSummary": r["args_summary"],
+                "resultSummary": r["result_summary"],
+                "durationMs": r["duration_ms"],
+            }
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # Recordatorios y agenda proactiva
+    # ------------------------------------------------------------------
+    def crear_recordatorio(self, title: str, due_at: str, details: str = "") -> dict[str, Any]:
+        rid = str(uuid.uuid4())
+        now = _utc_now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO reminders(id, title, details, due_at, status, notified, created_at)
+                VALUES (?, ?, ?, ?, 'pending', 0, ?)
+                """,
+                (rid, title.strip(), details.strip(), due_at.strip(), now),
+            )
+            row = self._conn.execute("SELECT * FROM reminders WHERE id = ?", (rid,)).fetchone()
+        return dict(row)
+
+    def listar_recordatorios(self, status: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if status:
+                rows = self._conn.execute(
+                    "SELECT * FROM reminders WHERE status = ? ORDER BY due_at ASC",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM reminders ORDER BY status ASC, due_at ASC"
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def completar_recordatorio(self, reminder_id: str) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                UPDATE reminders SET status = 'completed', completed_at = ?
+                WHERE id = ?
+                """,
+                (_utc_now(), reminder_id),
+            )
+            return cur.rowcount > 0
+
+    def eliminar_recordatorio(self, reminder_id: str) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
+            return cur.rowcount > 0
+
+    def obtener_recordatorios_vencidos(self, reference_iso: str | None = None) -> list[dict[str, Any]]:
+        now_iso = reference_iso or _utc_now()
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM reminders
+                WHERE status = 'pending' AND notified = 0 AND due_at <= ?
+                ORDER BY due_at ASC
+                """,
+                (now_iso,),
+            ).fetchall()
+            items = [dict(r) for r in rows]
+            if items:
+                ids = [(item["id"],) for item in items]
+                self._conn.executemany(
+                    "UPDATE reminders SET notified = 1 WHERE id = ?",
+                    ids,
+                )
+        return items
+
+    # ------------------------------------------------------------------
+    # Alertas proactivas
+    # ------------------------------------------------------------------
+    def registrar_alerta(
+        self,
+        source: str,
+        severity: str,
+        message: str,
+        metric_key: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        aid = str(uuid.uuid4())
+        now = _utc_now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO alerts(id, source, severity, message, metric_key, payload_json, acknowledged, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    aid,
+                    source,
+                    severity,
+                    message,
+                    metric_key,
+                    json.dumps(payload or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+        return {
+            "id": aid,
+            "source": source,
+            "severity": severity,
+            "message": message,
+            "metric_key": metric_key,
+            "payload": payload or {},
+            "acknowledged": False,
+            "created_at": now,
+        }
+
+    def listar_alertas(self, only_unacked: bool = False, limite: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            if only_unacked:
+                rows = self._conn.execute(
+                    "SELECT * FROM alerts WHERE acknowledged = 0 ORDER BY created_at DESC LIMIT ?",
+                    (limite,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM alerts ORDER BY created_at DESC LIMIT ?",
+                    (limite,),
+                ).fetchall()
+        results = []
+        for r in rows:
+            item = dict(r)
+            item["acknowledged"] = bool(item["acknowledged"])
+            try:
+                item["payload"] = json.loads(item.pop("payload_json", "{}"))
+            except json.JSONDecodeError:
+                item["payload"] = {}
+            results.append(item)
+        return results
+
+    def reconocer_alerta(self, alert_id: str) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE alerts SET acknowledged = 1 WHERE id = ?",
+                (alert_id,),
+            )
+            return cur.rowcount > 0
 
     def cerrar(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()

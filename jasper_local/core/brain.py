@@ -1,110 +1,223 @@
-"""Núcleo multimodal de razonamiento, tool calling y recolección pasiva QLoRA."""
+"""Núcleo cognitivo J.A.S.P.E.R. v2: streaming, memoria 3 niveles, PolicyEngine, detección de bucles y logs PII-safe."""
 from __future__ import annotations
 
 import json
 import os
+import time
+import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Iterator
 
-import ollama
-
-from config import CONFIG, SYSTEM_PROMPT
+from config import CONFIG, JasperConfig, SYSTEM_PROMPT, build_system_prompt
+from core.events import AgentEvent, EventBus
+from core.logging_utils import TurnMetrics, get_logger
 from core.memory import JasperMemory
-from modules.tools_windows import (
-    abrir_programa,
-    accion_gui,
-    cerrar_programa,
-    ejecutar_python,
-    estado_sistema,
-    gestionar_archivo,
-)
-from modules.vision import capturar_pantalla
+from core.ollama_client import OllamaClient
+from core.policy import ConfirmationRequest, PolicyEngine, summarize_args
+from modules.vision import cleanup_temp_captures
+from tools import ToolContext, ToolRegistry, build_default_registry
+from training.pii_redactor import redact_obj, redact_text
+
+logger = get_logger("brain")
+
+
+@dataclass
+class TurnResult:
+    """Resultado estructurado de un turno completo."""
+
+    reply: str
+    thinking: str = ""
+    tool_traces: list[dict[str, Any]] = field(default_factory=list)
+    pending_confirmation: dict[str, Any] | None = None
+    metrics: dict[str, Any] = field(default_factory=dict)
+    model_used: str = ""
+    error: bool = False
+
+
+def prune_history_tool_safe(
+    messages: list[dict[str, Any]],
+    max_messages: int,
+    max_images: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """
+    Poda el historial sin dejar mensajes `role='tool'` huérfanos sin su
+    `assistant(tool_calls)` previo, y elimina imágenes excedentes devolviendo
+    las rutas purgadas para limpiar archivos temporales.
+    """
+    if not messages:
+        return [], [], []
+
+    pruned_messages: list[dict[str, Any]] = []
+    system_msg = messages[0] if messages[0].get("role") == "system" else None
+    rest = messages[1:] if system_msg else list(messages)
+
+    if len(rest) > max_messages:
+        cut_idx = len(rest) - max_messages
+        # Retroceder o avanzar para no cortar un bloque assistant(tool_calls) -> tool
+        while cut_idx < len(rest) and rest[cut_idx].get("role") == "tool":
+            cut_idx += 1
+        pruned_messages = rest[:cut_idx]
+        rest = rest[cut_idx:]
+
+    # Garantizar invariante: nunca iniciar `rest` con `role == 'tool'`
+    while rest and rest[0].get("role") == "tool":
+        pruned_messages.append(rest.pop(0))
+
+    removed_images: list[str] = []
+    # Imágenes en mensajes podados
+    for msg in pruned_messages:
+        for p in msg.get("images") or []:
+            if isinstance(p, str) and p:
+                removed_images.append(p)
+
+    # Limitar imágenes restantes a `max_images`
+    img_indices = [
+        idx for idx, msg in enumerate(rest)
+        if isinstance(msg.get("images"), list) and len(msg["images"]) > 0
+    ]
+    excess = len(img_indices) - max_images
+    if excess > 0:
+        for idx in img_indices[:excess]:
+            old_paths = rest[idx].pop("images", [])
+            for p in old_paths:
+                if isinstance(p, str) and p:
+                    removed_images.append(p)
+
+    result = ([system_msg] if system_msg else []) + rest
+    return result, pruned_messages, removed_images
+
+
+def _build_compact_summary(previous_summary: str, dropped_messages: list[dict[str, Any]]) -> str:
+    """Compacta mensajes antiguos en un resumen conciso sin costo extra de inferencia."""
+    snippets: list[str] = []
+    for msg in dropped_messages:
+        role = msg.get("role", "")
+        content = (msg.get("content") or "").strip().replace("\n", " ")
+        if role not in {"user", "assistant"} or not content:
+            continue
+        label = "Arturo" if role == "user" else "J.A.S.P.E.R."
+        snippets.append(f"{label}: {content[:120]}")
+    if not snippets:
+        return previous_summary
+    merged = " | ".join(snippets[-8:])
+    combined = f"{previous_summary} | {merged}".strip(" |") if previous_summary else merged
+    return combined[-900:]
 
 
 class JasperBrain:
-    """Orquesta Ollama (qwen3-vl:8b), bucle de herramientas, contexto visual y logs QLoRA."""
+    """Orquesta razonamiento multimodal, streaming, herramientas, memoria y seguridad."""
 
     def __init__(
         self,
         memory: JasperMemory,
+        config: JasperConfig | None = None,
+        ollama_client: OllamaClient | None = None,
+        policy: PolicyEngine | None = None,
+        registry: ToolRegistry | None = None,
+        event_bus: EventBus | None = None,
         model: str | None = None,
         session_id: str = "default",
     ) -> None:
+        self.config = config or CONFIG
         self.memory = memory
-        self.model = model or CONFIG.model
+        self.model = model or self.config.model
         self.session_id = session_id
-        self.client = ollama.Client(host=CONFIG.ollama_host)
+        self.client = ollama_client or OllamaClient(
+            host=self.config.ollama_host,
+            timeout_sec=self.config.ollama_timeout_sec,
+        )
+        self.event_bus = event_bus or EventBus()
+        self.policy = policy or PolicyEngine(audit_callback=self.memory.registrar_auditoria)
+        self.registry = registry or build_default_registry(self.config.workspace_dir)
 
-        self.tool_functions: list[Callable[..., Any]] = [
-            estado_sistema,
-            abrir_programa,
-            cerrar_programa,
-            gestionar_archivo,
-            ejecutar_python,
-            accion_gui,
-            capturar_pantalla,
-        ]
-        self.tool_registry: dict[str, Callable[..., Any]] = {
-            fn.__name__: fn for fn in self.tool_functions
-        }
-
+        self.memory.crear_sesion(self.session_id)
         self.historial: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT}
         ]
         self.historial.extend(
-            self.memory.cargar_historial(session_id, limite=CONFIG.max_history_messages)
+            self.memory.cargar_historial(self.session_id, limite=self.config.max_history_messages)
+        )
+
+    def switch_session(self, session_id: str) -> None:
+        """Cambia la sesión activa cargando su historial persistido."""
+        self.session_id = session_id
+        self.memory.crear_sesion(session_id)
+        self.historial = [{"role": "system", "content": SYSTEM_PROMPT}]
+        self.historial.extend(
+            self.memory.cargar_historial(session_id, limite=self.config.max_history_messages)
         )
 
     def verificar_ollama(self) -> bool:
         """Verifica conexión con Ollama local y disponibilidad del modelo configurado."""
         try:
-            respuesta = self.client.list()
-            modelos = [m.model for m in getattr(respuesta, "models", [])]
-            if any(self.model == m or m.startswith(f"{self.model}:") for m in modelos):
+            if self.client.has_model(self.model):
                 return True
             print(f"J.A.S.P.E.R.: Modelo '{self.model}' no está instalado en Ollama.")
-            print(f"Ejecuta en PowerShell: ollama pull {self.model}")
+            print(f"Ejecuta: ollama pull {self.model}")
             return False
         except Exception as exc:
             print(
-                f"J.A.S.P.E.R.: Ollama no responde en {CONFIG.ollama_host} ({exc}). "
+                f"J.A.S.P.E.R.: Ollama no responde en {self.config.ollama_host} ({exc}). "
                 "Inicia Ollama y reintenta."
             )
             return False
 
     def reiniciar_sesion(self) -> None:
-        """Limpia el historial en RAM y en SQLite para la sesión actual."""
+        """Limpia el historial en RAM y SQLite para la sesión activa."""
         self.memory.limpiar_sesion(self.session_id)
         self.historial = [{"role": "system", "content": SYSTEM_PROMPT}]
 
+    def _select_model(self, voice_mode: bool, has_image: bool) -> str:
+        """Enruta opcionalmente turnos ligeros de voz sin imagen al fast_model."""
+        if (
+            voice_mode
+            and not has_image
+            and self.config.fast_model
+            and self.config.fast_model != self.model
+        ):
+            return self.config.fast_model
+        return self.model
+
+    def _refresh_system_prompt(self, user_query: str, voice_mode: bool) -> None:
+        """Enriquece el system prompt con memoria semántica relevante y alertas activas."""
+        q_emb = None
+        if self.config.embedding_model:
+            q_emb = self.client.embed(user_query, model=self.config.embedding_model)
+        relevant_facts = self.memory.buscar_hechos(
+            user_query, query_embedding=q_emb, limite=5
+        )
+        session = self.memory.obtener_sesion(self.session_id) or {}
+        summary = str(session.get("summary") or "")
+        alerts = self.memory.listar_alertas(only_unacked=True, limite=3)
+        prompt = build_system_prompt(
+            memory_facts=relevant_facts,
+            session_summary=summary,
+            proactive_alerts=alerts,
+            voice_mode=voice_mode,
+        )
+        if self.historial and self.historial[0].get("role") == "system":
+            self.historial[0] = {"role": "system", "content": prompt}
+        else:
+            self.historial.insert(0, {"role": "system", "content": prompt})
+
     def _podar_contexto_e_imagenes(self) -> None:
-        """
-        Mantiene el system prompt + últimos N mensajes y conserva como máximo
-        CONFIG.max_images_in_history (2) imágenes en el historial para no saturar
-        24 GB de RAM ni la ventana num_ctx=8192.
-        """
-        if len(self.historial) > CONFIG.max_history_messages + 1:
-            self.historial = [
-                self.historial[0],
-                *self.historial[-CONFIG.max_history_messages :],
-            ]
+        pruned_hist, dropped, removed_imgs = prune_history_tool_safe(
+            self.historial,
+            max_messages=self.config.max_history_messages,
+            max_images=self.config.max_images_in_history,
+        )
+        self.historial = pruned_hist
 
-        indices_con_imagen = [
-            idx
-            for idx, msg in enumerate(self.historial)
-            if isinstance(msg.get("images"), list) and len(msg["images"]) > 0
-        ]
+        if dropped:
+            session = self.memory.obtener_sesion(self.session_id) or {}
+            prev_summary = str(session.get("summary") or "")
+            new_summary = _build_compact_summary(prev_summary, dropped)
+            if new_summary != prev_summary:
+                self.memory.actualizar_resumen_sesion(self.session_id, new_summary)
 
-        excedente = len(indices_con_imagen) - CONFIG.max_images_in_history
-        if excedente > 0:
-            for idx in indices_con_imagen[:excedente]:
-                rutas_viejas = self.historial[idx].pop("images", [])
-                for ruta in rutas_viejas:
-                    if isinstance(ruta, str) and os.path.exists(ruta):
-                        try:
-                            os.remove(ruta)
-                        except OSError:
-                            pass
+        if removed_imgs:
+            cleanup_temp_captures(removed_imgs)
 
     def _registrar_log_entrenamiento(
         self,
@@ -112,9 +225,10 @@ class JasperBrain:
         turnos_turno: list[dict[str, Any]],
         tuvo_imagen: bool,
         modo_voz: bool,
+        model_used: str,
     ) -> None:
-        """Guarda turnos exitosos en training/raw_logs.jsonl para futuros ciclos QLoRA."""
-        mensajes_limpios: list[dict[str, Any]] = [
+        """Registra turnos redactados (PII-safe) en training/raw_logs.jsonl para curación."""
+        mensajes: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": entrada_usuario},
         ]
@@ -127,171 +241,369 @@ class JasperBrain:
                 copia["tool_calls"] = msg["tool_calls"]
             if msg.get("tool_name"):
                 copia["tool_name"] = msg["tool_name"]
-            mensajes_limpios.append(copia)
+            mensajes.append(copia)
+
+        if self.config.redact_pii_in_logs:
+            mensajes = redact_obj(mensajes)
 
         registro = {
+            "id": str(uuid.uuid4()),
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "session_id": self.session_id,
-            "model": self.model,
+            "model": model_used,
             "approved": False,
+            "rejected": False,
+            "corrected_response": None,
             "has_image": tuvo_imagen,
             "voice_mode": modo_voz,
-            "messages": mensajes_limpios,
+            "messages": mensajes,
         }
-        with open(CONFIG.raw_logs_path, "a", encoding="utf-8") as fh:
+        self.config.raw_logs_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.config.raw_logs_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(registro, ensure_ascii=False) + "\n")
 
-    def _normalizar_tool_calls(self, raw_calls: Any) -> list[dict[str, Any]]:
-        normalizados: list[dict[str, Any]] = []
-        for call in raw_calls or []:
-            if hasattr(call, "model_dump"):
-                normalizados.append(call.model_dump(exclude_none=True))
-            elif isinstance(call, dict):
-                normalizados.append(call)
-        return normalizados
+    def _emit(self, event_type: str, payload: dict[str, Any]) -> AgentEvent:
+        ev = AgentEvent(type=event_type, session_id=self.session_id, payload=payload)
+        self.event_bus.publish(ev)
+        return ev
 
-    def procesar_turno(self, entrada_usuario: str, modo_voz: bool = False) -> str:
-        """Ejecuta un turno completo con bucle de tool calling, visión y logging."""
+    def procesar_turno_stream(
+        self,
+        entrada_usuario: str,
+        *,
+        modo_voz: bool = False,
+        image_base64: str | None = None,
+        image_path: str | None = None,
+    ) -> Iterator[AgentEvent]:
+        """
+        Ejecuta un turno agéntico completo emitiendo eventos incrementales:
+        `status`, `thinking`, `token`, `tool_start`, `tool_result`,
+        `confirmation_required`, `done`, `error`.
+        """
+        started = time.monotonic()
+        first_token_at: float | None = None
+        has_image = bool(image_base64 or image_path)
+        active_model = self._select_model(modo_voz, has_image)
+        metrics = TurnMetrics(model=active_model, had_image=has_image, voice_mode=modo_voz)
+
+        yield self._emit("status", {"state": "thinking", "model": active_model})
+
+        # Actualizar título automático de la sesión en el primer turno
+        if self.memory.contar_mensajes(self.session_id) == 0:
+            title = entrada_usuario.strip()[:46] + ("…" if len(entrada_usuario.strip()) > 46 else "")
+            if title:
+                self.memory.actualizar_titulo_sesion(self.session_id, title)
+
+        self._refresh_system_prompt(entrada_usuario, modo_voz)
+
         contenido_usuario = (
             f"[MODO VOZ: prioriza brevedad directa para TTS] {entrada_usuario}"
             if modo_voz
             else entrada_usuario
         )
+        user_msg: dict[str, Any] = {"role": "user", "content": contenido_usuario}
+        if image_base64:
+            user_msg["images"] = [image_base64]
+        elif image_path and os.path.exists(image_path):
+            user_msg["images"] = [image_path]
 
-        self.historial.append({"role": "user", "content": contenido_usuario})
-        self.memory.guardar_mensaje(self.session_id, "user", contenido_usuario)
+        self.historial.append(user_msg)
         self._podar_contexto_e_imagenes()
 
+        # Persistir mensaje de usuario
+        self.memory.guardar_mensaje(
+            self.session_id, "user", contenido_usuario, has_image=has_image
+        )
+
+        ollama_tools = self.registry.to_ollama_tools()
         turnos_del_ciclo: list[dict[str, Any]] = []
-        tuvo_imagen = False
+        tool_traces: list[dict[str, Any]] = []
+        pending_confirmation: dict[str, Any] | None = None
+        all_thinking: list[str] = []
+        seen_signatures: dict[str, int] = {}
+        final_text = ""
 
         try:
-            respuesta = self.client.chat(
-                model=self.model,
-                messages=self.historial,
-                tools=self.tool_functions,
-                keep_alive=CONFIG.keep_alive,
-                options={
-                    "num_ctx": CONFIG.num_ctx,
-                    "temperature": 0.25,
-                },
-            )
-        except Exception as exc:
-            return f"Fallo de inferencia local en Ollama: {exc}"
+            for round_idx in range(self.config.max_tool_rounds + 1):
+                content_parts: list[str] = []
+                round_thinking: list[str] = []
+                tool_calls: list[dict[str, Any]] = []
 
-        mensaje = respuesta.message
-        msg_dict = mensaje.model_dump(exclude_none=True)
-        self.historial.append(msg_dict)
-        turnos_del_ciclo.append(msg_dict)
-
-        rondas = 0
-        while getattr(mensaje, "tool_calls", None) and rondas < 6:
-            rondas += 1
-            calls_norm = self._normalizar_tool_calls(mensaje.tool_calls)
-            self.memory.guardar_mensaje(
-                self.session_id,
-                "assistant",
-                msg_dict.get("content", "") or "",
-                tool_calls=calls_norm,
-            )
-
-            ruta_imagen_capturada: str | None = None
-
-            for call in mensaje.tool_calls:
-                nombre_fn = call.function.name
-                argumentos = call.function.arguments or {}
-                if isinstance(argumentos, str):
-                    try:
-                        argumentos = json.loads(argumentos)
-                    except json.JSONDecodeError:
-                        argumentos = {}
-
-                print(f"  [J.A.S.P.E.R. :: {nombre_fn}({argumentos})]")
-                funcion = self.tool_registry.get(nombre_fn)
-
-                if funcion is None:
-                    resultado = f"Herramienta no registrada: {nombre_fn}"
-                else:
-                    try:
-                        resultado = str(funcion(**argumentos))
-                    except Exception as exc:
-                        resultado = f"Error ejecutando {nombre_fn}: {exc}"
-
-                if (
-                    nombre_fn == "capturar_pantalla"
-                    and resultado
-                    and os.path.exists(resultado)
+                for chunk in self.client.chat_stream(
+                    model=active_model,
+                    messages=self.historial,
+                    tools=ollama_tools,
+                    keep_alive=self.config.keep_alive,
+                    options={
+                        "num_ctx": self.config.num_ctx,
+                        "temperature": self.config.temperature,
+                    },
                 ):
-                    ruta_imagen_capturada = resultado
-                    tuvo_imagen = True
-                    resultado = (
-                        "Captura de pantalla almacenada en buffer visual optimizado. "
-                        "Analiza la imagen adjunta."
+                    if chunk.thinking:
+                        round_thinking.append(chunk.thinking)
+                        all_thinking.append(chunk.thinking)
+                        yield self._emit("thinking", {"delta": chunk.thinking})
+                    if chunk.content:
+                        if first_token_at is None:
+                            first_token_at = time.monotonic()
+                            metrics.ttft_ms = round((first_token_at - started) * 1000.0, 1)
+                        content_parts.append(chunk.content)
+                        yield self._emit("token", {"delta": chunk.content})
+                    if chunk.tool_calls:
+                        tool_calls.extend(chunk.tool_calls)
+                    if chunk.done:
+                        metrics.prompt_tokens += chunk.prompt_eval_count
+                        metrics.eval_tokens += chunk.eval_count
+
+                assistant_text = "".join(content_parts).strip()
+                assistant_msg: dict[str, Any] = {"role": "assistant", "content": assistant_text}
+                if tool_calls:
+                    assistant_msg["tool_calls"] = tool_calls
+
+                self.historial.append(assistant_msg)
+                turnos_del_ciclo.append(assistant_msg)
+
+                if not tool_calls or round_idx >= self.config.max_tool_rounds:
+                    final_text = assistant_text or "Operación ejecutada sin salida adicional."
+                    break
+
+                metrics.rounds += 1
+                self.memory.guardar_mensaje(
+                    self.session_id,
+                    "assistant",
+                    assistant_text,
+                    tool_calls=tool_calls,
+                    thinking="".join(round_thinking).strip() or None,
+                )
+
+                loop_detected = False
+                captured_vision_path: str | None = None
+
+                for call in tool_calls:
+                    fn = call.get("function") or {}
+                    tool_name = str(fn.get("name") or "")
+                    tool_args = fn.get("arguments") or {}
+                    if not isinstance(tool_args, dict):
+                        tool_args = {}
+
+                    signature = f"{tool_name}:{json.dumps(tool_args, sort_keys=True, ensure_ascii=False)}"
+                    seen_signatures[signature] = seen_signatures.get(signature, 0) + 1
+                    if seen_signatures[signature] >= 3:
+                        loop_detected = True
+                        resultado = (
+                            f"Bucle detectado: '{tool_name}' ya se invocó 3 veces con argumentos idénticos. "
+                            "Deteniendo repetición y solicitando diagnóstico directo."
+                        )
+                        trace_status = "error"
+                        tool_duration = 0
+                    else:
+                        metrics.tool_calls_count += 1
+                        yield self._emit(
+                            "tool_start",
+                            {"name": tool_name, "args": tool_args},
+                        )
+                        spec = self.registry.get(tool_name)
+                        t0 = time.monotonic()
+                        ctx = ToolContext(
+                            session_id=self.session_id,
+                            policy=self.policy,
+                            memory=self.memory,
+                            ollama_client=self.client,
+                            config=self.config,
+                        )
+                        if spec is None:
+                            resultado = f"Herramienta no registrada: {tool_name}"
+                            trace_status = "error"
+                        else:
+                            ok_args, err_args = spec.validate_args(tool_args)
+                            if not ok_args:
+                                resultado = err_args
+                                trace_status = "error"
+                            else:
+                                try:
+                                    resultado = str(spec.handler(tool_args, ctx))
+                                    if ctx.pending_confirmation is not None:
+                                        trace_status = "blocked"
+                                        pending_confirmation = ctx.pending_confirmation.to_dict()
+                                        yield self._emit(
+                                            "confirmation_required",
+                                            pending_confirmation,
+                                        )
+                                    else:
+                                        trace_status = "executed"
+                                except Exception as exc:
+                                    resultado = f"Error ejecutando {tool_name}: {exc}"
+                                    trace_status = "error"
+
+                        tool_duration = max(1, int((time.monotonic() - t0) * 1000))
+
+                        # Auditoría para herramientas no bloqueadas (las bloqueadas ya se auditan en PolicyEngine)
+                        if trace_status != "blocked":
+                            self.memory.registrar_auditoria(
+                                session_id=self.session_id,
+                                tool_name=tool_name,
+                                status=trace_status,
+                                args_summary=summarize_args(tool_args),
+                                result_summary=resultado[:300],
+                                duration_ms=tool_duration,
+                                risk_level=spec.risk_level.value if spec else "unknown",
+                            )
+
+                        if ctx.captured_image and ctx.captured_image.get("path"):
+                            captured_vision_path = str(ctx.captured_image["path"])
+                            has_image = True
+
+                    trace_item = {
+                        "id": str(uuid.uuid4()),
+                        "name": tool_name,
+                        "args": tool_args,
+                        "status": trace_status,
+                        "durationMs": tool_duration,
+                        "summary": resultado[:200],
+                        "output": {"resultado": resultado},
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    }
+                    tool_traces.append(trace_item)
+                    yield self._emit("tool_result", trace_item)
+
+                    tool_msg = {
+                        "role": "tool",
+                        "tool_name": tool_name,
+                        "content": resultado,
+                    }
+                    self.historial.append(tool_msg)
+                    turnos_del_ciclo.append(tool_msg)
+                    self.memory.guardar_mensaje(
+                        self.session_id, "tool", resultado, tool_name=tool_name
                     )
 
-                tool_msg = {
-                    "role": "tool",
-                    "tool_name": nombre_fn,
-                    "content": resultado,
-                }
-                self.historial.append(tool_msg)
-                turnos_del_ciclo.append(tool_msg)
-                self.memory.guardar_mensaje(
-                    self.session_id,
-                    "tool",
-                    resultado,
-                    tool_name=nombre_fn,
-                )
+                if captured_vision_path and os.path.exists(captured_vision_path):
+                    vision_prompt = {
+                        "role": "user",
+                        "content": (
+                            "Analiza la captura adjunta ignorando elementos decorativos y responde con "
+                            "[Observación] -> [Diagnóstico] -> [Acción recomendada]."
+                        ),
+                        "images": [captured_vision_path],
+                    }
+                    self.historial.append(vision_prompt)
+                    self.memory.guardar_mensaje(
+                        self.session_id, "user", vision_prompt["content"], has_image=True
+                    )
+                    self._podar_contexto_e_imagenes()
 
-            if ruta_imagen_capturada:
-                vision_prompt = {
-                    "role": "user",
-                    "content": (
-                        "Analiza la captura adjunta ignorando elementos decorativos y responde con "
-                        "[Observación] -> [Diagnóstico] -> [Acción recomendada]."
-                    ),
-                    "images": [ruta_imagen_capturada],
-                }
-                self.historial.append(vision_prompt)
-                self.memory.guardar_mensaje(
-                    self.session_id,
-                    "user",
-                    vision_prompt["content"],
-                    has_image=True,
-                )
-                self._podar_contexto_e_imagenes()
+                if loop_detected:
+                    final_text = (
+                        "Se interrumpió un bucle repetitivo de herramientas. "
+                        "Revisa el último error en las trazas para ajustar los parámetros."
+                    )
+                    break
 
-            try:
-                respuesta = self.client.chat(
-                    model=self.model,
-                    messages=self.historial,
-                    tools=self.tool_functions,
-                    keep_alive=CONFIG.keep_alive,
-                    options={
-                        "num_ctx": CONFIG.num_ctx,
-                        "temperature": 0.25,
-                    },
-                )
-            except Exception as exc:
-                return f"Fallo en continuación de herramientas con Ollama: {exc}"
+        except Exception as exc:
+            # Evitar dejar historial en RAM inconsistente si falló sin respuesta
+            if self.historial and self.historial[-1].get("role") == "user":
+                self.historial.pop()
+            err_msg = f"Fallo de inferencia local en Ollama: {exc}"
+            logger.error(err_msg)
+            metrics.total_ms = round((time.monotonic() - started) * 1000.0, 1)
+            yield self._emit(
+                "error",
+                {"message": err_msg, "metrics": metrics.to_dict()},
+            )
+            return
 
-            mensaje = respuesta.message
-            msg_dict = mensaje.model_dump(exclude_none=True)
-            self.historial.append(msg_dict)
-            turnos_del_ciclo.append(msg_dict)
+        metrics.total_ms = round((time.monotonic() - started) * 1000.0, 1)
+        metrics.finalize_speed()
+        thinking_full = "".join(all_thinking).strip()
 
-        texto_final = (mensaje.content or "").strip() or "Operación ejecutada sin salida adicional."
-        self.memory.guardar_mensaje(self.session_id, "assistant", texto_final)
+        self.memory.guardar_mensaje(
+            self.session_id,
+            "assistant",
+            final_text,
+            thinking=thinking_full or None,
+            metrics=metrics.to_dict(),
+        )
 
-        if CONFIG.enable_training_logs:
+        if self.config.enable_training_logs:
             try:
                 self._registrar_log_entrenamiento(
                     entrada_usuario=entrada_usuario,
                     turnos_turno=turnos_del_ciclo,
-                    tuvo_imagen=tuvo_imagen,
+                    tuvo_imagen=has_image,
                     modo_voz=modo_voz,
+                    model_used=active_model,
                 )
             except OSError as exc:
-                print(f"[AVISO] No se pudo guardar el turno para revisión de entrenamiento: {exc}")
+                logger.warning("No se pudo guardar log de entrenamiento: %s", exc)
 
-        return texto_final
+        yield self._emit(
+            "done",
+            {
+                "reply": final_text,
+                "thinking": thinking_full,
+                "toolTraces": tool_traces,
+                "pendingConfirmation": pending_confirmation,
+                "metrics": metrics.to_dict(),
+                "model": active_model,
+            },
+        )
+
+    def procesar_turno(
+        self,
+        entrada_usuario: str,
+        modo_voz: bool = False,
+        image_base64: str | None = None,
+        image_path: str | None = None,
+    ) -> TurnResult:
+        """Ejecuta un turno completo y devuelve TurnResult estructurado."""
+        final_payload: dict[str, Any] = {}
+        error_flag = False
+        error_msg = ""
+
+        for event in self.procesar_turno_stream(
+            entrada_usuario,
+            modo_voz=modo_voz,
+            image_base64=image_base64,
+            image_path=image_path,
+        ):
+            if event.type == "done":
+                final_payload = event.payload
+            elif event.type == "error":
+                error_flag = True
+                error_msg = str(event.payload.get("message") or "Error desconocido")
+                final_payload = event.payload
+
+        if error_flag:
+            return TurnResult(
+                reply=error_msg,
+                metrics=final_payload.get("metrics") or {},
+                model_used=self.model,
+                error=True,
+            )
+
+        return TurnResult(
+            reply=str(final_payload.get("reply") or ""),
+            thinking=str(final_payload.get("thinking") or ""),
+            tool_traces=list(final_payload.get("toolTraces") or []),
+            pending_confirmation=final_payload.get("pendingConfirmation"),
+            metrics=dict(final_payload.get("metrics") or {}),
+            model_used=str(final_payload.get("model") or self.model),
+            error=False,
+        )
+
+    def resolver_confirmacion(
+        self, token: str, session_id: str, approved: bool
+    ) -> dict[str, Any]:
+        """Resuelve una confirmación de seguridad pendiente y registra el resultado en SQLite."""
+        outcome = self.policy.resolve_confirmation(token, session_id, approved)
+        self.memory.guardar_mensaje(session_id, "assistant", outcome["reply"])
+        self._emit(
+            "confirmation_resolved",
+            {
+                "token": token,
+                "status": outcome["status"],
+                "reply": outcome["reply"],
+                "toolTrace": outcome["toolTrace"],
+            },
+        )
+        return outcome

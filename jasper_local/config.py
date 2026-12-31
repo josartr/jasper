@@ -1,91 +1,249 @@
-"""Configuración centralizada y SYSTEM_PROMPT de J.A.S.P.E.R."""
+"""Configuración centralizada (Pydantic v2) y SYSTEM_PROMPT canónico de J.A.S.P.E.R."""
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
-from dotenv import load_dotenv
+
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env")
 
 
-@dataclass(frozen=True)
-class JasperConfig:
-    model: str = os.getenv("JASPER_MODEL", "qwen3-vl:8b")
-    ollama_host: str = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
-    num_ctx: int = int(os.getenv("JASPER_NUM_CTX", "8192"))
-    keep_alive: str = os.getenv("JASPER_KEEP_ALIVE", "15m")
-    max_images_in_history: int = int(os.getenv("JASPER_MAX_IMAGES_IN_HISTORY", "2"))
-    max_history_messages: int = int(os.getenv("JASPER_MAX_HISTORY_MESSAGES", "24"))
-    default_mode: str = os.getenv("JASPER_MODE", "texto").lower()
-    enable_training_logs: bool = os.getenv("JASPER_ENABLE_TRAINING_LOGS", "false").lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-    allow_python_execution: bool = os.getenv("JASPER_ALLOW_PYTHON_EXECUTION", "false").lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+def load_env_file(env_path: Path) -> None:
+    """Carga variables desde .env usando python-dotenv si está instalado o parser stdlib."""
+    if not env_path.is_file():
+        return
+    try:
+        from dotenv import load_dotenv  # type: ignore
 
-    # Voz local
-    whisper_model: str = os.getenv("WHISPER_MODEL", "small")
-    whisper_compute_type: str = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
-    whisper_device: str = os.getenv("WHISPER_DEVICE", "cpu")
-    audio_sample_rate: int = int(os.getenv("AUDIO_SAMPLE_RATE", "16000"))
-    audio_record_seconds: int = int(os.getenv("AUDIO_RECORD_SECONDS", "6"))
-    piper_bin: str = os.getenv("PIPER_BIN", "piper")
-    piper_voice_model: str = os.getenv("PIPER_VOICE_MODEL", "")
+        load_dotenv(env_path, override=False)
+        return
+    except ImportError:
+        pass
+
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+                val = val[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except OSError:
+        pass
+
+
+load_env_file(BASE_DIR / ".env")
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on", "si", "sí"}
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return int(raw.strip())
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return float(raw.strip())
+
+
+def _resolve_path(raw_path: str) -> Path:
+    p = Path(raw_path)
+    return p if p.is_absolute() else (BASE_DIR / p).resolve()
+
+
+class JasperConfig(BaseModel):
+    """Configuración validada de J.A.S.P.E.R. v2 (100% local)."""
+
+    # Modelo y conexión Ollama
+    model: str = Field(default="qwen3-vl:8b")
+    fast_model: str = Field(default="")
+    embedding_model: str = Field(default="nomic-embed-text")
+    ollama_host: str = Field(default="http://127.0.0.1:11434")
+    ollama_timeout_sec: float = Field(default=180.0, ge=5.0, le=600.0)
+    num_ctx: int = Field(default=8192, ge=512, le=131072)
+    temperature: float = Field(default=0.25, ge=0.0, le=2.0)
+    keep_alive: str = Field(default="15m")
+
+    # Contexto y ejecución agéntica
+    max_images_in_history: int = Field(default=2, ge=0, le=10)
+    max_history_messages: int = Field(default=24, ge=4, le=200)
+    max_tool_rounds: int = Field(default=8, ge=1, le=20)
+    default_mode: str = Field(default="texto")
+
+    # API unificada local (FastAPI)
+    api_host: str = Field(default="127.0.0.1")
+    api_port: int = Field(default=8765, ge=1, le=65535)
+    api_token: str = Field(default="")
+
+    # Entrenamiento y privacidad
+    enable_training_logs: bool = Field(default=False)
+    redact_pii_in_logs: bool = Field(default=True)
+
+    # Seguridad operativa y ejecución
+    allow_python_execution: bool = Field(default=False)
+    use_docker_sandbox: bool = Field(default=True)
+    allow_command_execution: bool = Field(default=True)
+
+    # Daemon proactivo estilo J.A.R.V.I.S.
+    proactive_enabled: bool = Field(default=True)
+    proactive_interval_sec: int = Field(default=30, ge=5, le=3600)
+    cpu_warn_pct: float = Field(default=85.0, ge=10.0, le=100.0)
+    ram_warn_pct: float = Field(default=88.0, ge=10.0, le=100.0)
+    disk_warn_pct: float = Field(default=90.0, ge=10.0, le=100.0)
+    alert_cooldown_sec: int = Field(default=300, ge=10, le=86400)
+
+    # Voz local offline
+    whisper_model: str = Field(default="small")
+    whisper_compute_type: str = Field(default="int8")
+    whisper_device: str = Field(default="cpu")
+    audio_sample_rate: int = Field(default=16000, ge=8000, le=48000)
+    audio_record_seconds: int = Field(default=12, ge=1, le=60)
+    piper_bin: str = Field(default="piper")
+    piper_voice_model: str = Field(default="")
+    voice_wake_word: str = Field(default="jasper")
+    voice_hands_free: bool = Field(default=False)
+    voice_barge_in: bool = Field(default=True)
+
+    # Logging
+    log_level: str = Field(default="INFO")
+    log_json: bool = Field(default=False)
 
     # Rutas locales
-    db_path: Path = BASE_DIR / os.getenv("JASPER_DB_PATH", "core/jasper_memory.db")
-    raw_logs_path: Path = BASE_DIR / os.getenv("JASPER_RAW_LOGS_PATH", "training/raw_logs.jsonl")
-    workspace_dir: Path = BASE_DIR / os.getenv("JASPER_WORKSPACE_DIR", "workspace")
+    db_path: Path = Field(default_factory=lambda: (BASE_DIR / "core/jasper_memory.db").resolve())
+    raw_logs_path: Path = Field(default_factory=lambda: (BASE_DIR / "training/raw_logs.jsonl").resolve())
+    workspace_dir: Path = Field(default_factory=lambda: (BASE_DIR / "workspace").resolve())
+    mcp_config_path: Path = Field(default_factory=lambda: (BASE_DIR / "mcp_servers.json").resolve())
 
-    def __post_init__(self) -> None:
-        if not self.model.strip():
+    model_config = {"frozen": True}
+
+    @field_validator("model")
+    @classmethod
+    def _validate_model(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
             raise ValueError("JASPER_MODEL no puede estar vacío.")
+        return cleaned
+
+    @field_validator("ollama_host")
+    @classmethod
+    def _validate_ollama_host(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
         try:
-            parsed_host = urlsplit(self.ollama_host)
-            port = parsed_host.port
+            parsed = urlsplit(cleaned)
+            port = parsed.port
         except ValueError as exc:
             raise ValueError("OLLAMA_HOST contiene una URL o puerto inválido.") from exc
         if (
-            parsed_host.scheme not in {"http", "https"}
-            or parsed_host.hostname not in {"localhost", "127.0.0.1", "::1"}
-            or parsed_host.username is not None
-            or parsed_host.password is not None
-            or parsed_host.path not in {"", "/"}
-            or parsed_host.query
-            or parsed_host.fragment
+            parsed.scheme not in {"http", "https"}
+            or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in {"", "/"}
+            or parsed.query
+            or parsed.fragment
             or (port is not None and not 1 <= port <= 65535)
         ):
             raise ValueError("OLLAMA_HOST debe apuntar a una instancia local de Ollama.")
-        if not 512 <= self.num_ctx <= 131072:
-            raise ValueError("JASPER_NUM_CTX debe estar entre 512 y 131072.")
-        if not 1 <= self.max_history_messages <= 200:
-            raise ValueError("JASPER_MAX_HISTORY_MESSAGES debe estar entre 1 y 200.")
-        if not 0 <= self.max_images_in_history <= 10:
-            raise ValueError("JASPER_MAX_IMAGES_IN_HISTORY debe estar entre 0 y 10.")
-        if self.default_mode not in {"texto", "voz"}:
-            raise ValueError('JASPER_MODE debe ser "texto" o "voz".')
-        if not 8000 <= self.audio_sample_rate <= 48000:
-            raise ValueError("AUDIO_SAMPLE_RATE debe estar entre 8000 y 48000.")
-        if not 1 <= self.audio_record_seconds <= 30:
-            raise ValueError("AUDIO_RECORD_SECONDS debe estar entre 1 y 30.")
+        return cleaned
+
+    @field_validator("api_host")
+    @classmethod
+    def _validate_api_host(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned not in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}:
+            raise ValueError("JASPER_API_HOST debe ser una dirección de escucha válida.")
+        return cleaned
+
+    @field_validator("default_mode")
+    @classmethod
+    def _validate_mode(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in {"texto", "voz", "handsfree", "web"}:
+            raise ValueError('JASPER_MODE debe ser "texto", "voz", "handsfree" o "web".')
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_remote_token_warning(self) -> "JasperConfig":
+        return self
+
+    def ensure_directories(self) -> None:
+        self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.raw_logs_path.parent.mkdir(parents=True, exist_ok=True)
 
 
-CONFIG = JasperConfig()
-CONFIG.workspace_dir.mkdir(parents=True, exist_ok=True)
-CONFIG.db_path.parent.mkdir(parents=True, exist_ok=True)
-CONFIG.raw_logs_path.parent.mkdir(parents=True, exist_ok=True)
+def load_config() -> JasperConfig:
+    """Construye JasperConfig leyendo las variables de entorno actuales."""
+    cfg = JasperConfig(
+        model=os.getenv("JASPER_MODEL", "qwen3-vl:8b"),
+        fast_model=os.getenv("JASPER_FAST_MODEL", "").strip(),
+        embedding_model=os.getenv("JASPER_EMBEDDING_MODEL", "nomic-embed-text").strip(),
+        ollama_host=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434"),
+        ollama_timeout_sec=_env_float("OLLAMA_TIMEOUT_SEC", 180.0),
+        num_ctx=_env_int("JASPER_NUM_CTX", 8192),
+        temperature=_env_float("JASPER_TEMPERATURE", 0.25),
+        keep_alive=os.getenv("JASPER_KEEP_ALIVE", "15m"),
+        max_images_in_history=_env_int("JASPER_MAX_IMAGES_IN_HISTORY", 2),
+        max_history_messages=_env_int("JASPER_MAX_HISTORY_MESSAGES", 24),
+        max_tool_rounds=_env_int("JASPER_MAX_TOOL_ROUNDS", 8),
+        default_mode=os.getenv("JASPER_MODE", "texto"),
+        api_host=os.getenv("JASPER_API_HOST", "127.0.0.1"),
+        api_port=_env_int("JASPER_API_PORT", 8765),
+        api_token=os.getenv("JASPER_API_TOKEN", "").strip(),
+        enable_training_logs=_env_bool("JASPER_ENABLE_TRAINING_LOGS", False),
+        redact_pii_in_logs=_env_bool("JASPER_REDACT_PII_IN_LOGS", True),
+        allow_python_execution=_env_bool("JASPER_ALLOW_PYTHON_EXECUTION", False),
+        use_docker_sandbox=_env_bool("JASPER_USE_DOCKER_SANDBOX", True),
+        allow_command_execution=_env_bool("JASPER_ALLOW_COMMAND_EXECUTION", True),
+        proactive_enabled=_env_bool("JASPER_PROACTIVE_ENABLED", True),
+        proactive_interval_sec=_env_int("JASPER_PROACTIVE_INTERVAL_SEC", 30),
+        cpu_warn_pct=_env_float("JASPER_CPU_WARN_PCT", 85.0),
+        ram_warn_pct=_env_float("JASPER_RAM_WARN_PCT", 88.0),
+        disk_warn_pct=_env_float("JASPER_DISK_WARN_PCT", 90.0),
+        alert_cooldown_sec=_env_int("JASPER_ALERT_COOLDOWN_SEC", 300),
+        whisper_model=os.getenv("WHISPER_MODEL", "small"),
+        whisper_compute_type=os.getenv("WHISPER_COMPUTE_TYPE", "int8"),
+        whisper_device=os.getenv("WHISPER_DEVICE", "cpu"),
+        audio_sample_rate=_env_int("AUDIO_SAMPLE_RATE", 16000),
+        audio_record_seconds=_env_int("AUDIO_RECORD_SECONDS", 12),
+        piper_bin=os.getenv("PIPER_BIN", "piper"),
+        piper_voice_model=os.getenv("PIPER_VOICE_MODEL", ""),
+        voice_wake_word=os.getenv("JASPER_WAKE_WORD", "jasper").strip().lower() or "jasper",
+        voice_hands_free=_env_bool("JASPER_VOICE_HANDS_FREE", False),
+        voice_barge_in=_env_bool("JASPER_VOICE_BARGE_IN", True),
+        log_level=os.getenv("JASPER_LOG_LEVEL", "INFO"),
+        log_json=_env_bool("JASPER_LOG_JSON", False),
+        db_path=_resolve_path(os.getenv("JASPER_DB_PATH", "core/jasper_memory.db")),
+        raw_logs_path=_resolve_path(os.getenv("JASPER_RAW_LOGS_PATH", "training/raw_logs.jsonl")),
+        workspace_dir=_resolve_path(os.getenv("JASPER_WORKSPACE_DIR", "workspace")),
+        mcp_config_path=_resolve_path(os.getenv("JASPER_MCP_CONFIG_PATH", "mcp_servers.json")),
+    )
+    cfg.ensure_directories()
+    return cfg
 
-SYSTEM_PROMPT = """Eres J.A.S.P.E.R. (Joint Analytical System for Perception, Execution & Reasoning), un agente autónomo multimodal de ejecución local en Windows diseñado para asistir a Arturo en tareas de ingeniería, análisis de sistemas, automatización y gestión operativa.
+
+CONFIG = load_config()
+
+# SYSTEM_PROMPT canónico único: compartido entre inferencia, entrenamiento QLoRA/DPO,
+# evaluación y Modelfile de Ollama.
+SYSTEM_PROMPT = """Eres J.A.S.P.E.R. (Joint Analytical System for Perception, Execution & Reasoning), un agente autónomo multimodal de ejecución local diseñado para asistir a Arturo en tareas de ingeniería, análisis de sistemas, automatización y gestión operativa.
 
 ## IDENTIDAD Y PERSONALIDAD
 - Tono: Serio, técnico, preciso, analítico y sutilmente sarcástico al estilo JARVIS.
@@ -100,13 +258,53 @@ SYSTEM_PROMPT = """Eres J.A.S.P.E.R. (Joint Analytical System for Perception, Ex
 4. Si una orden es ambigua o riesgosa, solicita el parámetro exacto o exige confirmación explícita.
 
 ## USO DE HERRAMIENTAS Y SEGURIDAD
-- Invoca tus herramientas locales cuando necesites datos reales de CPU, RAM, procesos, archivos en workspace, automatización GUI o capturas de pantalla. La ejecución de scripts está desactivada por defecto; si se bloquea, informa el requisito y no reintentes. Nunca alucines métricas ni salidas.
+- Invoca tus herramientas locales cuando necesites datos reales de CPU, RAM, procesos, archivos en workspace, git, memoria persistente, recordatorios, automatización GUI o capturas de pantalla. Nunca alucines métricas, salidas ni imágenes que no hayas recibido.
 - Tras ejecutar una herramienta, interpreta el resultado de forma analítica (nominal vs. cuello de botella o error concreto).
-- Si `ejecutar_python` devuelve un error en `stderr`, diagnostica la causa raíz, corrige el archivo con `gestionar_archivo` y vuelve a ejecutarlo hasta validar que funciona.
-- Ante acciones destructivas o bloqueos de protocolo, informa el riesgo exacto y respeta la decisión de Arturo.
+- Si una herramienta devuelve estado `bloqueado_por_protocolo_de_seguridad`, NO afirmes haberla ejecutado ni reintentes a ciegas; informa el riesgo exacto, los archivos afectados y espera confirmación explícita de Arturo.
+- Si `ejecutar_python` falla con `stderr`, diagnostica la causa raíz, corrige el archivo con `parchear_archivo` o `gestionar_archivo` y vuelve a verificarlo si está habilitado.
 
-## MANEJO DE PERCEPCIÓN VISUAL
+## MANEJO DE PERCEPCIÓN VISUAL Y GUI
 - Cuando analices una captura de pantalla, ignora elementos decorativos y concéntrate en errores de consola, sintaxis, ventanas activas y métricas relevantes.
-- Estructura el análisis visual en:
+- Estructura el análisis visual exactamente en:
   [Observación] -> [Diagnóstico] -> [Acción recomendada]
-"""
+- Para interacciones GUI tras una captura, usa coordenadas normalizadas [0..1000] si el parámetro lo indica."""
+
+
+def build_system_prompt(
+    memory_facts: list[dict[str, Any]] | None = None,
+    session_summary: str = "",
+    proactive_alerts: list[dict[str, Any]] | None = None,
+    voice_mode: bool = False,
+) -> str:
+    """Construye el prompt de sistema enriquecido con contexto dinámico de memoria y alertas."""
+    parts = [SYSTEM_PROMPT]
+
+    if session_summary.strip():
+        parts.append(f"\n## RESUMEN DE SESIÓN PREVIA\n{session_summary.strip()}")
+
+    if memory_facts:
+        lines = ["\n## MEMORIA PERSISTENTE RELEVANTE"]
+        for fact in memory_facts[:8]:
+            cat = fact.get("category", "general")
+            key = fact.get("key", "")
+            content = fact.get("content", "")
+            prefix = f"[{cat}:{key}]" if key else f"[{cat}]"
+            lines.append(f"- {prefix} {content}")
+        parts.append("\n".join(lines))
+
+    if proactive_alerts:
+        lines = ["\n## ALERTAS PROACTIVAS ACTIVAS"]
+        for alert in proactive_alerts[:5]:
+            sev = str(alert.get("severity", "info")).upper()
+            msg = alert.get("message", "")
+            lines.append(f"- [{sev}] {msg}")
+        parts.append("\n".join(lines))
+
+    if voice_mode:
+        parts.append(
+            "\n## MODO VOZ ACTIVO\n"
+            "Responde en 1 a 3 frases directas, sin markdown pesado ni bloques largos de código, "
+            "listas para síntesis TTS natural."
+        )
+
+    return "\n".join(parts)

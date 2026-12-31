@@ -129,7 +129,7 @@ export function WorkspaceView({ onAnalyzeFile }: WorkspaceViewProps) {
             <h2 className="font-display text-sm font-semibold text-[#F8FAFC]">
               Espacio de trabajo
             </h2>
-            <p className="text-[11px] font-mono text-[#64748B]">jasper-workspace/</p>
+            <p className="text-[11px] font-mono text-[#64748B]">jasper_local/workspace/</p>
           </div>
           <div className="flex items-center gap-1">
             <button

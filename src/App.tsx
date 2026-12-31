@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Bell,
+  Brain,
   Code2,
+  Database,
   FolderCode,
   Menu,
   Plus,
@@ -12,29 +15,38 @@ import {
 } from 'lucide-react';
 import { AuditView } from './components/AuditView.tsx';
 import { ConsoleView } from './components/ConsoleView.tsx';
+import { MemoryProactiveView } from './components/MemoryProactiveView.tsx';
 import { PythonOllamaView } from './components/PythonOllamaView.tsx';
 import { TelemetryView } from './components/TelemetryView.tsx';
+import { TrainingView } from './components/TrainingView.tsx';
 import { WorkspaceView } from './components/WorkspaceView.tsx';
 import {
-  DEFAULT_OLLAMA_MODEL,
-  DEFAULT_OLLAMA_URL,
-  type OllamaModelTag,
-  probeLocalOllama,
-  runLocalOllamaAgentTurn,
+  ackAlert,
+  apiFetch,
+  fetchAlerts,
+  fetchBackendHealth,
+  openJasperWebSocket,
   speakWithBrowserTts,
   stopBrowserTts,
-} from './lib/ollamaClient.ts';
+  streamChatTurn,
+} from './lib/jasperApi.ts';
+import { DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL } from './lib/ollamaClient.ts';
 import type {
+  AgentStreamEvent,
   AttachedImage,
   AuditLogEntry,
   ChatMessage,
   JasperSession,
+  OllamaModelTag,
+  PendingConfirmation,
+  ProactiveAlert,
   TelemetrySnapshot,
+  ToolExecutionTrace,
+  TurnMetrics,
 } from './types/jasper.ts';
 
-type ActiveTab = 'console' | 'python' | 'telemetry' | 'workspace' | 'audit';
+type ActiveTab = 'console' | 'python' | 'telemetry' | 'workspace' | 'memory' | 'training' | 'audit';
 
-const STORAGE_KEY = 'jasper_local_sessions_v1';
 const OLLAMA_SETTINGS_KEY = 'jasper_ollama_local_v2';
 
 function createFreshSession(): JasperSession {
@@ -46,20 +58,6 @@ function createFreshSession(): JasperSession {
     updatedAt: now,
     messages: [],
   };
-}
-
-function loadStoredSessions(): JasperSession[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [createFreshSession()];
-    const parsed = JSON.parse(raw) as JasperSession[];
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      return parsed;
-    }
-  } catch {
-    // Ignore storage corruption
-  }
-  return [createFreshSession()];
 }
 
 function loadOllamaSettings(): { ollamaUrl: string; ollamaModel: string } {
@@ -76,25 +74,23 @@ function loadOllamaSettings(): { ollamaUrl: string; ollamaModel: string } {
   } catch {
     // Ignore storage error
   }
-  return {
-    ollamaUrl: DEFAULT_OLLAMA_URL,
-    ollamaModel: DEFAULT_OLLAMA_MODEL,
-  };
+  return { ollamaUrl: DEFAULT_OLLAMA_URL, ollamaModel: DEFAULT_OLLAMA_MODEL };
 }
 
 const VIEW_TITLES: Record<ActiveTab, string> = {
-  console: 'Consola local (Ollama)',
+  console: 'Consola local (FastAPI + Ollama)',
   python: 'Proyecto Python · QLoRA',
   telemetry: 'Telemetría local',
   workspace: 'Espacio de trabajo',
+  memory: 'Memoria & Vigilancia',
+  training: 'Entrenamiento & DPO',
   audit: 'Registro de acciones',
 };
 
 export default function App() {
-  const [initialSessions] = useState<JasperSession[]>(() => loadStoredSessions());
-  const [sessions, setSessions] = useState<JasperSession[]>(initialSessions);
-  const [activeSessionId, setActiveSessionId] = useState<string>(initialSessions[0].id);
-  const [activeTab, setActiveTab] = useState<ActiveTab>('python');
+  const [sessions, setSessions] = useState<JasperSession[]>([createFreshSession()]);
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => sessions[0]?.id || 'default');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('console');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [initialOllama] = useState(() => loadOllamaSettings());
@@ -102,6 +98,7 @@ export default function App() {
   const [ollamaModel, setOllamaModel] = useState<string>(initialOllama.ollamaModel);
   const [ollamaStatus, setOllamaStatus] = useState<'checking' | 'online' | 'offline'>('checking');
   const [detectedModels, setDetectedModels] = useState<OllamaModelTag[]>([]);
+  const [backendOnline, setBackendOnline] = useState<boolean>(false);
 
   const [sending, setSending] = useState(false);
   const [confirmingToken, setConfirmingToken] = useState<string | null>(null);
@@ -113,58 +110,94 @@ export default function App() {
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
   const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
   const [auditLoading, setAuditLoading] = useState(false);
+  const [activeAlerts, setActiveAlerts] = useState<ProactiveAlert[]>([]);
+  const wsRef = useRef<WebSocket | null>(null);
 
-  const activeSession =
-    sessions.find((s) => s.id === activeSessionId) || sessions[0];
-
-  useEffect(() => {
-    try {
-      const compact = sessions.slice(0, 15).map((s) => ({
-        ...s,
-        messages: s.messages.slice(-40),
-      }));
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(compact));
-    } catch {
-      // Ignore quota exceeded
-    }
-  }, [sessions]);
+  const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0];
 
   useEffect(() => {
     try {
-      localStorage.setItem(
-        OLLAMA_SETTINGS_KEY,
-        JSON.stringify({ ollamaUrl, ollamaModel })
-      );
+      localStorage.setItem(OLLAMA_SETTINGS_KEY, JSON.stringify({ ollamaUrl, ollamaModel }));
     } catch {
       // Ignore storage error
     }
   }, [ollamaUrl, ollamaModel]);
 
+  const loadSessionsFromBackend = useCallback(async () => {
+    try {
+      const data = await apiFetch<{
+        sessions: Array<{ id: string; title: string; summary?: string; created_at: string; updated_at: string; message_count?: number }>;
+      }>('/api/sessions');
+      if (Array.isArray(data.sessions) && data.sessions.length > 0) {
+        const mapped: JasperSession[] = data.sessions.map((s) => ({
+          id: s.id,
+          title: s.title,
+          summary: s.summary,
+          createdAt: s.created_at,
+          updatedAt: s.updated_at,
+          messageCount: s.message_count,
+          messages: [],
+        }));
+        setSessions(mapped);
+        setActiveSessionId(mapped[0].id);
+        return mapped[0].id;
+      }
+    } catch {
+      // Keep local fallback session
+    }
+    return null;
+  }, []);
+
+  const loadSessionMessages = useCallback(async (sessionId: string) => {
+    try {
+      const data = await apiFetch<{
+        messages: Array<{
+          id?: number;
+          role: string;
+          content: string;
+          thinking?: string;
+          metrics?: TurnMetrics;
+          created_at?: string;
+        }>;
+      }>(`/api/sessions/${encodeURIComponent(sessionId)}`);
+      const visible: ChatMessage[] = (data.messages || [])
+        .filter((m) => m.role === 'user' || m.role === 'assistant')
+        .filter((m) => m.content && m.content.trim().length > 0)
+        .map((m) => ({
+          id: String(m.id ?? crypto.randomUUID()),
+          role: m.role as 'user' | 'assistant',
+          content: m.content,
+          thinking: m.thinking,
+          metrics: m.metrics,
+          timestamp: m.created_at || new Date().toISOString(),
+        }));
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? { ...s, messages: visible } : s))
+      );
+    } catch {
+      // Ignore if session not yet created on backend
+    }
+  }, []);
+
   const checkOllamaConnection = useCallback(async () => {
     setOllamaStatus('checking');
     try {
-      const models = await probeLocalOllama(ollamaUrl);
-      setDetectedModels(models);
-      setOllamaStatus('online');
-      const hasCurrent = models.some((m) => m.name === ollamaModel);
-      if (!hasCurrent && models.length > 0) {
-        const preferred =
-          models.find((m) => m.name.includes('qwen3-vl:8b')) ||
-          models.find((m) => m.name.includes('qwen3-vl')) ||
-          models[0];
-        if (preferred) setOllamaModel(preferred.name);
-      }
+      const health = await fetchBackendHealth();
+      setBackendOnline(true);
+      setDetectedModels(health.models || []);
+      setOllamaStatus(health.ollamaOnline ? 'online' : 'offline');
+      if (health.ollamaHost) setOllamaUrl(health.ollamaHost);
+      if (health.model) setOllamaModel(health.model);
     } catch {
+      setBackendOnline(false);
       setOllamaStatus('offline');
     }
-  }, [ollamaUrl, ollamaModel]);
+  }, []);
 
   const fetchTelemetry = useCallback(async () => {
     setTelemetryLoading(true);
     try {
-      const res = await fetch('/api/telemetry');
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error de telemetría');
+      const data = await apiFetch<TelemetrySnapshot>('/api/telemetry');
       setTelemetry(data);
       setTelemetryError(null);
     } catch (err) {
@@ -177,11 +210,8 @@ export default function App() {
   const fetchAudit = useCallback(async () => {
     setAuditLoading(true);
     try {
-      const res = await fetch('/api/audit');
-      const data = await res.json();
-      if (res.ok && Array.isArray(data.entries)) {
-        setAuditEntries(data.entries);
-      }
+      const data = await apiFetch<{ entries: AuditLogEntry[] }>('/api/audit');
+      if (Array.isArray(data.entries)) setAuditEntries(data.entries);
     } catch {
       // Ignore transient poll errors
     } finally {
@@ -189,16 +219,47 @@ export default function App() {
     }
   }, []);
 
+  const loadAlerts = useCallback(async () => {
+    try {
+      const data = await fetchAlerts(true);
+      setActiveAlerts(data.alerts || []);
+    } catch {
+      // Ignore
+    }
+  }, []);
+
   useEffect(() => {
     checkOllamaConnection();
     fetchTelemetry();
     fetchAudit();
-    const interval = setInterval(fetchTelemetry, 6000);
+    loadAlerts();
+    loadSessionsFromBackend().then((sid) => {
+      if (sid) loadSessionMessages(sid);
+    });
+    const interval = setInterval(() => {
+      fetchTelemetry();
+      loadAlerts();
+    }, 6000);
     return () => {
       clearInterval(interval);
       stopBrowserTts();
     };
-  }, [checkOllamaConnection, fetchTelemetry, fetchAudit]);
+  }, [checkOllamaConnection, fetchTelemetry, fetchAudit, loadAlerts, loadSessionsFromBackend, loadSessionMessages]);
+
+  // Subscribe to proactive alerts via WebSocket
+  useEffect(() => {
+    if (!backendOnline) return;
+    wsRef.current?.close();
+    const ws = openJasperWebSocket(activeSessionId, (ev: AgentStreamEvent) => {
+      if (ev.type === 'proactive_alert' || ev.type === 'reminder_due') {
+        loadAlerts();
+      }
+    });
+    wsRef.current = ws;
+    return () => {
+      ws?.close();
+    };
+  }, [activeSessionId, backendOnline, loadAlerts]);
 
   const stopAudio = useCallback(() => {
     stopBrowserTts();
@@ -214,23 +275,42 @@ export default function App() {
 
   const updateSessionById = useCallback(
     (sessionId: string, updater: (session: JasperSession) => JasperSession) => {
-      setSessions((prev) =>
-        prev.map((s) => (s.id === sessionId ? updater(s) : s))
-      );
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? updater(s) : s)));
     },
     []
   );
 
-  const handleNewSession = () => {
+  const handleNewSession = async () => {
     stopAudio();
-    const fresh = createFreshSession();
-    setSessions((prev) => [fresh, ...prev]);
-    setActiveSessionId(fresh.id);
+    try {
+      const created = await apiFetch<{ id: string; title: string; created_at: string; updated_at: string }>(
+        '/api/sessions',
+        { method: 'POST', body: JSON.stringify({ title: 'Nueva sesión local' }) }
+      );
+      const fresh: JasperSession = {
+        id: created.id,
+        title: created.title,
+        createdAt: created.created_at,
+        updatedAt: created.updated_at,
+        messages: [],
+      };
+      setSessions((prev) => [fresh, ...prev]);
+      setActiveSessionId(fresh.id);
+    } catch {
+      const fresh = createFreshSession();
+      setSessions((prev) => [fresh, ...prev]);
+      setActiveSessionId(fresh.id);
+    }
     setActiveTab('console');
     setMobileMenuOpen(false);
   };
 
-  const handleDeleteSession = (id: string) => {
+  const handleDeleteSession = async (id: string) => {
+    try {
+      await apiFetch(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    } catch {
+      // Ignore network error
+    }
     setSessions((prev) => {
       const remaining = prev.filter((s) => s.id !== id);
       if (remaining.length === 0) {
@@ -238,9 +318,7 @@ export default function App() {
         setActiveSessionId(fresh.id);
         return [fresh];
       }
-      if (id === activeSessionId) {
-        setActiveSessionId(remaining[0].id);
-      }
+      if (id === activeSessionId) setActiveSessionId(remaining[0].id);
       return remaining;
     });
   };
@@ -268,7 +346,14 @@ export default function App() {
         : undefined,
     };
 
-    const priorMessages = activeSession.messages;
+    const assistantMsgId = crypto.randomUUID();
+    const assistantPlaceholder: ChatMessage = {
+      id: assistantMsgId,
+      role: 'assistant',
+      content: '',
+      timestamp: now,
+      toolTraces: [],
+    };
 
     updateSessionById(targetSessionId, (s) => ({
       ...s,
@@ -277,57 +362,91 @@ export default function App() {
           ? payload.prompt.slice(0, 42) + (payload.prompt.length > 42 ? '…' : '')
           : s.title,
       updatedAt: now,
-      messages: [...s.messages, userMsg],
+      messages: [...s.messages, userMsg, assistantPlaceholder],
     }));
 
     setSending(true);
+    let finalText = '';
     try {
-      const localRes = await runLocalOllamaAgentTurn({
+      await streamChatTurn({
         sessionId: targetSessionId,
-        baseUrl: ollamaUrl,
-        model: ollamaModel,
         prompt: payload.prompt,
         voiceMode: Boolean(payload.voiceMode),
         image: payload.image,
-        history: priorMessages,
+        model: ollamaModel,
+        onEvent: (ev) => {
+          if (ev.type === 'token') {
+            const delta = String(ev.payload.delta || '');
+            finalText += delta;
+            updateSessionById(targetSessionId, (s) => ({
+              ...s,
+              messages: s.messages.map((m) =>
+                m.id === assistantMsgId ? { ...m, content: m.content + delta } : m
+              ),
+            }));
+          } else if (ev.type === 'tool_result') {
+            const trace = ev.payload as unknown as ToolExecutionTrace;
+            updateSessionById(targetSessionId, (s) => ({
+              ...s,
+              messages: s.messages.map((m) =>
+                m.id === assistantMsgId
+                  ? { ...m, toolTraces: [...(m.toolTraces || []), trace] }
+                  : m
+              ),
+            }));
+          } else if (ev.type === 'confirmation_required') {
+            const pending = ev.payload as unknown as PendingConfirmation;
+            updateSessionById(targetSessionId, (s) => ({
+              ...s,
+              messages: s.messages.map((m) =>
+                m.id === assistantMsgId ? { ...m, pendingConfirmation: pending } : m
+              ),
+            }));
+          } else if (ev.type === 'done') {
+            finalText = String(ev.payload.reply || finalText);
+            setOllamaStatus('online');
+            updateSessionById(targetSessionId, (s) => ({
+              ...s,
+              updatedAt: new Date().toISOString(),
+              messages: s.messages.map((m) =>
+                m.id === assistantMsgId
+                  ? {
+                      ...m,
+                      content: finalText,
+                      thinking: String(ev.payload.thinking || ''),
+                      metrics: ev.payload.metrics as TurnMetrics,
+                    }
+                  : m
+              ),
+            }));
+          } else if (ev.type === 'error') {
+            const errMsg = String(ev.payload.message || 'Error en inferencia local.');
+            setOllamaStatus('offline');
+            updateSessionById(targetSessionId, (s) => ({
+              ...s,
+              messages: s.messages.map((m) =>
+                m.id === assistantMsgId ? { ...m, content: errMsg, error: true } : m
+              ),
+            }));
+          }
+        },
       });
-
-      setOllamaStatus('online');
-
-      const assistantMsg: ChatMessage = {
-        id: crypto.randomUUID(),
-        role: 'assistant',
-        content: localRes.reply,
-        timestamp: new Date().toISOString(),
-        toolTraces: localRes.toolTraces,
-        pendingConfirmation: localRes.pendingConfirmation,
-      };
-
-      updateSessionById(targetSessionId, (s) => ({
-        ...s,
-        updatedAt: assistantMsg.timestamp,
-        messages: [...s.messages, assistantMsg],
-      }));
 
       fetchTelemetry();
       fetchAudit();
 
-      if (autoSpeak || payload.voiceMode) {
-        speakMessage(assistantMsg.id, assistantMsg.content);
+      if ((autoSpeak || payload.voiceMode) && finalText) {
+        speakMessage(assistantMsgId, finalText);
       }
     } catch (err) {
       setOllamaStatus('offline');
-      const errMsg: ChatMessage = {
-        id: crypto.randomUUID(),
-        role: 'assistant',
-        content: (err as Error).message,
-        timestamp: new Date().toISOString(),
-        error: true,
-      };
       updateSessionById(targetSessionId, (s) => ({
         ...s,
-        updatedAt: errMsg.timestamp,
-        messages: [...s.messages, errMsg],
+        messages: s.messages.map((m) =>
+          m.id === assistantMsgId
+            ? { ...m, content: (err as Error).message, error: true }
+            : m
+        ),
       }));
     } finally {
       setSending(false);
@@ -338,19 +457,14 @@ export default function App() {
     const targetSessionId = activeSession.id;
     setConfirmingToken(token);
     try {
-      const res = await fetch('/api/confirm-action', {
+      const data = await apiFetch<{
+        status: 'confirmed' | 'cancelled';
+        reply: string;
+        toolTrace?: ToolExecutionTrace;
+      }>('/api/confirm-action', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          token,
-          sessionId: targetSessionId,
-          approved,
-        }),
+        body: JSON.stringify({ token, sessionId: targetSessionId, approved }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'No se pudo procesar la confirmación.');
-      }
 
       const followUp: ChatMessage = {
         id: crypto.randomUUID(),
@@ -368,53 +482,38 @@ export default function App() {
             m.pendingConfirmation?.token === token
               ? {
                   ...m,
-                  pendingConfirmation: {
-                    ...m.pendingConfirmation,
-                    status: data.status as 'confirmed' | 'cancelled',
-                  },
+                  pendingConfirmation: { ...m.pendingConfirmation, status: data.status },
                 }
               : m
           ),
           followUp,
         ],
       }));
-
       fetchAudit();
       fetchTelemetry();
     } catch (err) {
-      const errMsg: ChatMessage = {
-        id: crypto.randomUUID(),
-        role: 'assistant',
-        content: (err as Error).message,
-        timestamp: new Date().toISOString(),
-        error: true,
-      };
       updateSessionById(targetSessionId, (s) => ({
         ...s,
-        messages: [...s.messages, errMsg],
+        messages: [
+          ...s.messages,
+          {
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            content: (err as Error).message,
+            timestamp: new Date().toISOString(),
+            error: true,
+          },
+        ],
       }));
     } finally {
       setConfirmingToken(null);
     }
   };
 
-  const handleRequestTelemetryAnalysis = () => {
-    setActiveTab('console');
-    handleSendMessage({
-      prompt:
-        'Ejecuta un diagnóstico completo de la telemetría local (CPU, RAM, disco y procesos) e indica si existen cuellos de botella.',
-    });
-  };
-
-  const handleAnalyzeWorkspaceFile = (filePath: string) => {
-    setActiveTab('console');
-    handleSendMessage({
-      prompt: `Lee y analiza el archivo "${filePath}" en busca de errores de sintaxis, problemas lógicos o mejoras técnicas concretas.`,
-    });
-  };
-
-  const navItems: Array<{ id: ActiveTab; label: string; icon: typeof Terminal }> = [
+  const navItems: Array<{ id: ActiveTab; label: string; icon: typeof Terminal; badge?: number }> = [
     { id: 'console', label: 'Consola', icon: Terminal },
+    { id: 'memory', label: 'Memoria & Alertas', icon: Brain, badge: activeAlerts.length || undefined },
+    { id: 'training', label: 'Entrenamiento QLoRA', icon: Database },
     { id: 'python', label: 'Python · Ollama', icon: Code2 },
     { id: 'telemetry', label: 'Telemetría', icon: Activity },
     { id: 'workspace', label: 'Espacio de trabajo', icon: FolderCode },
@@ -425,7 +524,7 @@ export default function App() {
     <div className="flex flex-col h-full bg-[#0E131B] border-r border-[#1E293B]">
       <div className="h-14 px-5 border-b border-[#1E293B] flex items-center justify-between shrink-0">
         <span className="font-display text-base font-bold tracking-wider text-[#F8FAFC] whitespace-nowrap shrink-0">
-          J.A.S.P.E.R.
+          J.A.S.P.E.R. <span className="text-[10px] font-mono text-[#38BDF8]">v2</span>
         </span>
         <button
           type="button"
@@ -450,15 +549,23 @@ export default function App() {
                 setMobileMenuOpen(false);
                 if (item.id === 'audit') fetchAudit();
                 if (item.id === 'telemetry') fetchTelemetry();
+                if (item.id === 'memory') loadAlerts();
               }}
-              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 active
                   ? 'bg-[#172334] text-[#F8FAFC]'
                   : 'text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#141B26]'
               }`}
             >
-              <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#38BDF8]' : ''}`} />
-              <span>{item.label}</span>
+              <span className="flex items-center gap-2.5 min-w-0">
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#38BDF8]' : ''}`} />
+                <span className="truncate">{item.label}</span>
+              </span>
+              {item.badge ? (
+                <span className="px-1.5 py-0.5 rounded-full bg-[#F59E0B]/20 text-[#FCD34D] text-[10px] font-mono">
+                  {item.badge}
+                </span>
+              ) : null}
             </button>
           );
         })}
@@ -466,7 +573,7 @@ export default function App() {
 
       <div className="flex-1 overflow-y-auto p-3 space-y-1.5 min-h-0">
         <div className="px-2 pb-1 flex items-center justify-between">
-          <span className="text-[11px] font-medium text-[#64748B]">Sesiones locales</span>
+          <span className="text-[11px] font-medium text-[#64748B]">Sesiones SQLite</span>
           <span className="text-[11px] font-mono tabular-nums text-[#475569]">
             {sessions.length}
           </span>
@@ -489,6 +596,7 @@ export default function App() {
                   setActiveSessionId(session.id);
                   setActiveTab('console');
                   setMobileMenuOpen(false);
+                  loadSessionMessages(session.id);
                 }}
                 className="flex-1 text-left truncate cursor-pointer"
               >
@@ -507,10 +615,15 @@ export default function App() {
         })}
       </div>
 
-      {/* Real live local engine + host telemetry summary */}
       <div className="p-4 border-t border-[#1E293B] bg-[#0B0F14] space-y-2 shrink-0">
         <div className="flex items-center justify-between text-[11px] text-[#8B98A5]">
-          <span>Ollama local</span>
+          <span>Motor Python</span>
+          <span className={`font-mono ${backendOnline ? 'text-[#16A34A]' : 'text-[#EF4444]'}`}>
+            {backendOnline ? 'activo' : 'offline'}
+          </span>
+        </div>
+        <div className="flex items-center justify-between text-[11px] text-[#8B98A5]">
+          <span>Ollama</span>
           <span
             className={`font-mono truncate max-w-[130px] ${
               ollamaStatus === 'online'
@@ -525,12 +638,6 @@ export default function App() {
               : ollamaStatus === 'checking'
                 ? 'verificando'
                 : 'desconectado'}
-          </span>
-        </div>
-        <div className="flex items-center justify-between text-[11px] text-[#8B98A5]">
-          <span>Nodo local</span>
-          <span className="font-mono text-[#64748B] truncate max-w-[120px]">
-            {telemetry?.hostname || 'cargando'}
           </span>
         </div>
         {telemetry ? (
@@ -603,6 +710,34 @@ export default function App() {
           </button>
         </header>
 
+        {activeAlerts.length > 0 && activeTab !== 'memory' && (
+          <div className="px-5 py-2 border-b border-[#78350F] bg-[#1B140C] flex items-center justify-between gap-3 text-xs text-[#FCD34D]">
+            <div className="flex items-center gap-2 min-w-0">
+              <Bell className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{activeAlerts[0].message}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setActiveTab('memory')}
+                className="underline hover:text-white cursor-pointer"
+              >
+                Ver
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await ackAlert(activeAlerts[0].id);
+                  loadAlerts();
+                }}
+                className="px-2 py-0.5 rounded border border-[#78350F] hover:bg-white/10 cursor-pointer"
+              >
+                OK
+              </button>
+            </div>
+          </div>
+        )}
+
         <main className="flex-1 min-h-0 overflow-hidden">
           {activeTab === 'console' && (
             <ConsoleView
@@ -623,6 +758,10 @@ export default function App() {
               onStopAudio={stopAudio}
             />
           )}
+
+          {activeTab === 'memory' && <MemoryProactiveView />}
+
+          {activeTab === 'training' && <TrainingView />}
 
           {activeTab === 'python' && (
             <PythonOllamaView
@@ -647,20 +786,29 @@ export default function App() {
               loading={telemetryLoading}
               error={telemetryError}
               onRefresh={fetchTelemetry}
-              onRequestAnalysis={handleRequestTelemetryAnalysis}
+              onRequestAnalysis={() => {
+                setActiveTab('console');
+                handleSendMessage({
+                  prompt:
+                    'Ejecuta un diagnóstico completo de la telemetría local (CPU, RAM, disco y procesos) e indica si existen cuellos de botella.',
+                });
+              }}
             />
           )}
 
           {activeTab === 'workspace' && (
-            <WorkspaceView onAnalyzeFile={handleAnalyzeWorkspaceFile} />
+            <WorkspaceView
+              onAnalyzeFile={(filePath) => {
+                setActiveTab('console');
+                handleSendMessage({
+                  prompt: `Lee y analiza el archivo "${filePath}" en busca de errores de sintaxis, problemas lógicos o mejoras técnicas concretas.`,
+                });
+              }}
+            />
           )}
 
           {activeTab === 'audit' && (
-            <AuditView
-              entries={auditEntries}
-              loading={auditLoading}
-              onRefresh={fetchAudit}
-            />
+            <AuditView entries={auditEntries} loading={auditLoading} onRefresh={fetchAudit} />
           )}
         </main>
       </div>

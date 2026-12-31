@@ -1,0 +1,43 @@
+name: J.A.S.P.E.R. CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: jasper_local
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install core dependencies
+        run: python -m pip install --upgrade pip && pip install fastapi uvicorn pydantic
+      - name: Compile check
+        run: python -m compileall -q .
+      - name: Run unit and API tests
+        run: python -m unittest discover -s tests -v
+      - name: Validate dataset build pipeline
+        run: python training/dataset_builder.py
+      - name: Validate Colab notebook JSON
+        run: python -m json.tool training/jasper_qlora_colab.ipynb > /dev/null
+
+  web-hud:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install
+      - name: Typecheck
+        run: npm run lint
+      - name: Build HUD
+        run: npm run build
