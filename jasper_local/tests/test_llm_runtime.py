@@ -140,6 +140,59 @@ class LLMRuntimeTests(unittest.TestCase):
             self.assertIn("--threads", cmd)
             self.assertIn("6", cmd)
 
+    def test_find_compatible_release_and_cudart_selection(self) -> None:
+        from setup_runtime import _find_compatible_release, _select_cudart_asset
+
+        releases = [
+            {
+                "tag_name": "v1.3.0",
+                "draft": False,
+                "prerelease": False,
+                "assets": [{"name": "nightly-tag.txt"}],
+            },
+            {
+                "tag_name": "b13876",
+                "draft": False,
+                "prerelease": True,
+                "assets": [
+                    {"name": "llama-b13876-bin-win-cpu-x64.zip"},
+                    {"name": "llama-b13876-bin-win-cpu-arm64.zip"},
+                    {"name": "llama-b13876-bin-win-cuda-12.4-x64.zip"},
+                    {"name": "llama-b13876-bin-win-cuda-13.5-x64.zip"},
+                    {"name": "cudart-llama-bin-win-cuda-12.4-x64.zip"},
+                    {"name": "llama-b13876-bin-win-vulkan-x64.zip"},
+                    {"name": "llama-b13876-bin-win-openvino-2026.5.1-x64.zip"},
+                    {"name": "llama-b13876-bin-ubuntu-x64.tar.gz"},
+                    {"name": "llama-b13876-bin-ubuntu-openvino-2026.5.1-x64.tar.gz"},
+                    {"name": "llama-b13876-bin-macos-arm64.tar.gz"},
+                ],
+            },
+        ]
+
+        match_win_cpu = _find_compatible_release(releases, "cpu", system="windows", machine="AMD64")
+        assert match_win_cpu is not None
+        self.assertEqual(match_win_cpu[0]["tag_name"], "b13876")
+        self.assertEqual(match_win_cpu[1]["name"], "llama-b13876-bin-win-cpu-x64.zip")
+
+        match_win_cuda = _find_compatible_release(releases, "cuda", system="windows", machine="AMD64")
+        assert match_win_cuda is not None
+        self.assertEqual(match_win_cuda[1]["name"], "llama-b13876-bin-win-cuda-12.4-x64.zip")
+        cudart = _select_cudart_asset(match_win_cuda[0]["assets"], match_win_cuda[1]["name"])
+        assert cudart is not None
+        self.assertEqual(cudart["name"], "cudart-llama-bin-win-cuda-12.4-x64.zip")
+
+        match_win_vulkan = _find_compatible_release(releases, "vulkan", system="windows", machine="AMD64")
+        assert match_win_vulkan is not None
+        self.assertEqual(match_win_vulkan[1]["name"], "llama-b13876-bin-win-vulkan-x64.zip")
+
+        match_linux_cpu = _find_compatible_release(releases, "cpu", system="linux", machine="x86_64")
+        assert match_linux_cpu is not None
+        self.assertEqual(match_linux_cpu[1]["name"], "llama-b13876-bin-ubuntu-x64.tar.gz")
+
+        match_mac_metal = _find_compatible_release(releases, "metal", system="darwin", machine="arm64")
+        assert match_mac_metal is not None
+        self.assertEqual(match_mac_metal[1]["name"], "llama-b13876-bin-macos-arm64.tar.gz")
+
 
 if __name__ == "__main__":
     unittest.main()
