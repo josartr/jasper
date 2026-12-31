@@ -1,4 +1,4 @@
-"""Registro extensible de herramientas locales y MCP con esquemas OpenAI/Ollama."""
+"""Registro extensible de herramientas locales y MCP con esquemas OpenAI-compatible (llama.cpp)."""
 from __future__ import annotations
 
 import unicodedata
@@ -37,14 +37,15 @@ _TOOL_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (
         (
             "red", "network", "puerto", "puertos", "port", "ports", "dns", "conexion",
-            "conectividad", "localhost", "ip", "internet", "socket", "ping", "latencia", "ollama",
+            "conectividad", "localhost", "ip", "internet", "socket", "ping", "latencia",
+            "llama", "llm", "servidor",
         ),
         ("diagnostico_red",),
     ),
     (
         (
             "git", "commit", "diff", "rama", "branch", "status", "repo", "repositorio",
-            "comando", "shell", "pytest", "npm", "node", "ollama", "ls", "dir", "whoami",
+            "comando", "shell", "pytest", "npm", "node", "llama", "ls", "dir", "whoami",
         ),
         ("gestionar_git", "ejecutar_comando"),
     ),
@@ -108,7 +109,7 @@ class ToolContext:
     session_id: str
     policy: Any  # PolicyEngine
     memory: Any = None  # JasperMemory
-    ollama_client: Any = None  # OllamaClient
+    llm_client: Any = None  # LLMClient
     config: Any = None  # JasperConfig
     pending_confirmation: ConfirmationRequest | None = None
     captured_image: dict[str, Any] | None = None
@@ -126,7 +127,7 @@ class ToolSpec:
     source: str = "builtin"
     required: list[str] = field(default_factory=list)
 
-    def to_ollama_schema(self, compact: bool = False) -> dict[str, Any]:
+    def to_llm_schema(self, compact: bool = False) -> dict[str, Any]:
         params = dict(self.parameters) if self.parameters else {"type": "object", "properties": {}}
         if "type" not in params:
             params["type"] = "object"
@@ -161,7 +162,7 @@ class ToolSpec:
 
 
 class ToolRegistry:
-    """Almacena herramientas nativas y MCP y exporta sus esquemas para Ollama y QLoRA."""
+    """Almacena herramientas nativas y MCP y exporta sus esquemas para llama.cpp y QLoRA."""
 
     def __init__(self) -> None:
         self._tools: dict[str, ToolSpec] = {}
@@ -181,8 +182,8 @@ class ToolRegistry:
     def all_specs(self) -> list[ToolSpec]:
         return [self._tools[k] for k in sorted(self._tools.keys())]
 
-    def to_ollama_tools(self, compact: bool = False) -> list[dict[str, Any]]:
-        return [spec.to_ollama_schema(compact=compact) for spec in self.all_specs()]
+    def to_llm_tools(self, compact: bool = False) -> list[dict[str, Any]]:
+        return [spec.to_llm_schema(compact=compact) for spec in self.all_specs()]
 
     def select_tools_for_query(
         self,
@@ -193,7 +194,7 @@ class ToolRegistry:
     ) -> list[dict[str, Any]]:
         """Selecciona el subconjunto óptimo de herramientas para reducir tokens de prefill."""
         if (mode or "smart").strip().lower() == "all":
-            return self.to_ollama_tools(compact=compact)
+            return self.to_llm_tools(compact=compact)
 
         selected: set[str] = {name for name in _CORE_TOOLS if name in self._tools}
         # Incluir siempre herramientas MCP externas registradas por el usuario.
@@ -215,7 +216,7 @@ class ToolRegistry:
                     selected.add(tname)
 
         return [
-            self._tools[name].to_ollama_schema(compact=compact)
+            self._tools[name].to_llm_schema(compact=compact)
             for name in sorted(selected)
         ]
 

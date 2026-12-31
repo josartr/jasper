@@ -370,7 +370,7 @@ def _read_listening_ports(limit: int = 20) -> list[dict[str, Any]]:
 
 
 def collect_network_diagnostics(
-    ollama_host: str = "http://127.0.0.1:11434",
+    llm_url: str = "http://127.0.0.1:8080",
     check_host: str = "",
 ) -> dict[str, Any]:
     """Recolecta diagnóstico de red local de solo lectura sin ejecutar shell externo."""
@@ -386,26 +386,26 @@ def collect_network_diagnostics(
     if not local_ips:
         local_ips = ["127.0.0.1"]
 
-    parsed = urlsplit(ollama_host or "http://127.0.0.1:11434")
-    ollama_target_host = parsed.hostname or "127.0.0.1"
-    ollama_target_port = parsed.port or (443 if parsed.scheme == "https" else 11434)
+    parsed = urlsplit(llm_url or "http://127.0.0.1:8080")
+    target_host = parsed.hostname or "127.0.0.1"
+    target_port = parsed.port or (443 if parsed.scheme == "https" else 8080)
     t0 = time.monotonic()
-    ollama_info: dict[str, Any] = {
-        "host": ollama_host,
+    llm_info: dict[str, Any] = {
+        "host": llm_url,
         "reachable": False,
         "latency_ms": None,
     }
     try:
-        with socket.create_connection((ollama_target_host, ollama_target_port), timeout=1.0):
-            ollama_info["reachable"] = True
-            ollama_info["latency_ms"] = _round2((time.monotonic() - t0) * 1000.0)
+        with socket.create_connection((target_host, target_port), timeout=1.0):
+            llm_info["reachable"] = True
+            llm_info["latency_ms"] = _round2((time.monotonic() - t0) * 1000.0)
     except OSError as exc:
-        ollama_info["error"] = str(exc)
+        llm_info["error"] = str(exc)
 
     result: dict[str, Any] = {
         "hostname": hostname,
         "local_ips": local_ips,
-        "ollama": ollama_info,
+        "llm_server": llm_info,
         "listening_ports": _read_listening_ports(limit=20),
     }
 
@@ -460,9 +460,9 @@ def register_system_tools(registry: Any) -> None:
         return json.dumps({"procesos": snap["processes"]}, ensure_ascii=False)
 
     def diagnostico_red(args: dict[str, Any], ctx: ToolContext) -> str:
-        ollama_host = getattr(ctx.config, "ollama_host", "http://127.0.0.1:11434") if ctx.config else "http://127.0.0.1:11434"
+        llm_url = getattr(ctx.config, "llm_url", "http://127.0.0.1:8080") if ctx.config else "http://127.0.0.1:8080"
         host_dns = str(args.get("host_dns") or "")
-        diag = collect_network_diagnostics(ollama_host=ollama_host, check_host=host_dns)
+        diag = collect_network_diagnostics(llm_url=llm_url, check_host=host_dns)
         return json.dumps(diag, ensure_ascii=False)
 
     def abrir_programa(args: dict[str, Any], ctx: ToolContext) -> str:
@@ -653,7 +653,7 @@ def register_system_tools(registry: Any) -> None:
         ),
         ToolSpec(
             name="diagnostico_red",
-            description="Diagnóstico de red local de solo lectura: hostname, IPs, disponibilidad/latencia de Ollama, puertos en escucha y resolución DNS opcional.",
+            description="Diagnóstico de red local de solo lectura: hostname, IPs, disponibilidad/latencia del servidor LLM local (llama-server), puertos en escucha y resolución DNS opcional.",
             parameters={
                 "type": "object",
                 "properties": {

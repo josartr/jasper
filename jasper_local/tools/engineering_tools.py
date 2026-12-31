@@ -17,7 +17,7 @@ ALLOWED_BINARIES: set[str] = {
     "node",
     "npm",
     "rg",
-    "ollama",
+    "llama-server",
     "ls",
     "dir",
     "whoami",
@@ -180,7 +180,7 @@ def register_engineering_tools(registry: Any, workspace_root: Path) -> None:
     registry.register(
         ToolSpec(
             name="ejecutar_comando",
-            description="Ejecuta comandos de ingeniería autorizados sin shell (allowlist: git, pytest, python, node, npm, rg, ollama, ls, whoami).",
+            description="Ejecuta comandos de ingeniería autorizados sin shell (allowlist: git, pytest, python, node, npm, rg, llama-server, ls, whoami).",
             parameters={
                 "type": "object",
                 "properties": {

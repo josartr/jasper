@@ -1,4 +1,4 @@
-# Dependencias base de J.A.S.P.E.R. v2 (100% local, costo cero)
+# Dependencias base de J.A.S.P.E.R. v2 (100% local, sin Ollama, costo cero)
 fastapi>=0.115.0
 uvicorn>=0.30.0
 pydantic>=2.7.0
@@ -6,8 +6,8 @@ python-dotenv>=1.0.1
 psutil>=6.0.0
 Pillow>=10.4.0
 
-# Cliente Ollama opcional (el núcleo también incluye OllamaClient HTTP stdlib)
-ollama>=0.4.7
+# El motor LLM usa llama.cpp (llama-server) vía HTTP stdlib OpenAI-compatible.
+# Instala el binario oficial sin compilar C++ con: python setup_runtime.py
 
 # Percepción visual y automatización GUI (opcional en servidores headless)
 mss>=9.0.1

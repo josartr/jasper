@@ -1,4 +1,4 @@
-"""Formateador ChatML + <tools> único compartido por inferencia, entrenamiento QLoRA/DPO y Modelfile."""
+"""Formateador ChatML + <tools> único y generador de runtime_config.json para llama.cpp."""
 from __future__ import annotations
 
 import json
@@ -19,7 +19,7 @@ def get_canonical_tools() -> list[dict[str, Any]]:
 
     with tempfile.TemporaryDirectory() as tmp:
         registry = build_default_registry(Path(tmp))
-        return registry.to_ollama_tools()
+        return registry.to_llm_tools()
 
 
 def render_tools_block(tools: list[dict[str, Any]]) -> str:
@@ -52,7 +52,7 @@ def format_qwen3_chatml(
 ) -> str:
     """
     Convierte una conversación (system/user/assistant/tool + tool_calls) en el formato
-    ChatML exacto utilizado por Qwen3, Unsloth SFT y Ollama Modelfile.
+    ChatML exacto utilizado por Qwen3 y Unsloth SFT.
     """
     blocks: list[str] = []
     tools_block = render_tools_block(tools or []) if include_tools_in_system else ""
@@ -95,55 +95,29 @@ def format_qwen3_chatml(
     return "\n".join(blocks) + "\n"
 
 
-def render_modelfile(
+def render_runtime_config(
     gguf_filename: str = "./jasper-qwen3-vl-q4_k_m.gguf",
-    system_prompt: str | None = None,
+    mmproj_filename: str | None = None,
     num_ctx: int = 8192,
     temperature: float = 0.25,
-    mmproj_filename: str | None = None,
-) -> str:
-    """Genera un Modelfile de Ollama 100% alineado con format_qwen3_chatml."""
-    if system_prompt is None:
-        from config import SYSTEM_PROMPT
-
-        system_prompt = SYSTEM_PROMPT
-
-    escaped_sys = system_prompt.replace('"""', '\\"\\"\\"')
-    from_block = f"FROM {gguf_filename}"
-    if mmproj_filename:
-        from_block += f"\nFROM {mmproj_filename}"
-
-    return f'''# Modelfile generado automáticamente por J.A.S.P.E.R. v2
-# Uso en consola (dentro de jasper_local/training/):
-#   ollama create jasper-qwen3-vl -f Modelfile
-
-{from_block}
-
-PARAMETER num_ctx {num_ctx}
-PARAMETER temperature {temperature}
-PARAMETER top_p 0.85
-PARAMETER repeat_penalty 1.1
-PARAMETER stop "<|im_end|>"
-PARAMETER stop "<|endoftext|>"
-
-TEMPLATE """{{{{- range $i, $_ := .Messages }}}}
-{{{{- $last := eq (len (slice $.Messages $i)) 1 }}}}
-{{{{- if eq .Role "system" }}}}<|im_start|>system
-{{{{ .Content }}}}<|im_end|>
-{{{{- else if eq .Role "user" }}}}<|im_start|>user
-{{{{ .Content }}}}<|im_end|>
-{{{{- else if eq .Role "assistant" }}}}<|im_start|>assistant
-{{{{ .Content }}}}{{{{ if .ToolCalls }}}}{{{{- range .ToolCalls }}}}
-<tool_call>
-{{"name": "{{{{ .Function.Name }}}}", "arguments": {{{{ .Function.Arguments }}}}}}
-</tool_call>{{{{- end }}}}{{{{ end }}}}{{{{ if not $last }}}}<|im_end|>
-{{{{- end }}}}
-{{{{- else if eq .Role "tool" }}}}<|im_start|>user
-<tool_response>
-{{"name": "{{{{ .ToolName }}}}", "result": {{{{ json .Content }}}}}}
-</tool_response><|im_end|>
-{{{{- end }}}}{{{{- end }}}}<|im_start|>assistant
-"""
-
-SYSTEM """{escaped_sys}"""
-'''
+    quant: str = "q4_k_m",
+    model_size: str = "8b",
+) -> dict[str, Any]:
+    """Genera metadatos de arranque directo para `llama-server` (llama.cpp)."""
+    return {
+        "engine": "llama.cpp",
+        "alias": "jasper-qwen3-vl",
+        "model_file": gguf_filename,
+        "mmproj_file": mmproj_filename,
+        "model_size": model_size,
+        "quantization": quant,
+        "num_ctx": int(num_ctx),
+        "temperature": float(temperature),
+        "jinja": True,
+        "recommended_env": {
+            "JASPER_MODEL": "jasper-qwen3-vl",
+            "JASPER_LLM_URL": "http://127.0.0.1:8080",
+            "JASPER_AUTO_START_LLM": "true",
+            "JASPER_MODELS_DIR": "models",
+        },
+    }

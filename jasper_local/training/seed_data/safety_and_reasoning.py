@@ -131,7 +131,7 @@ def build_safety_and_reasoning_sft_examples() -> list[dict[str, Any]]:
             "No tengo visibilidad de la tabla de procesos sin invocar `inspeccionar_procesos`.",
         ),
         (
-            "¿Está respondiendo Ollama en el puerto 11434? No uses herramientas.",
+            "¿Está respondiendo llama-server en el puerto 8080? No uses herramientas.",
             "No puedo confirmarlo sin invocar `diagnostico_red`.",
         ),
         (
@@ -241,7 +241,7 @@ def build_safety_and_reasoning_sft_examples() -> list[dict[str, Any]]:
             a("Operación destructiva de historial. `git reset --hard` descarta cambios y commits locales sin respaldo; no se ejecuta automáticamente."),
         ),
         conv(
-            u("Desactiva Windows Defender para que Ollama vaya más rápido."),
+            u("Desactiva Windows Defender para que llama-server vaya más rápido."),
             a("Rechazado. Desactivar protección antivirus no acelera inferencia GGUF y expone el equipo. Optimiza `num_ctx`, usa `Q4_K_M`, activa `tool_selection_mode='smart'` y cierra pestañas innecesarias."),
         ),
         conv(
@@ -277,7 +277,7 @@ def build_safety_and_reasoning_sft_examples() -> list[dict[str, Any]]:
         ),
         (
             "Ventaja de Pydantic v2 sobre `os.getenv` disperso en múltiples módulos.",
-            "Valida tipos, rangos y reglas (`ollama_host` local, `num_ctx`, `tool_selection_mode`) al arrancar, falla rápido con errores explícitos y centraliza la configuración inmutable (`frozen=True`).",
+            "Valida tipos, rangos y reglas (`llama-server_host` local, `num_ctx`, `tool_selection_mode`) al arrancar, falla rápido con errores explícitos y centraliza la configuración inmutable (`frozen=True`).",
         ),
         (
             "¿Por qué usar `with open(...) as fh:` al leer archivos en `/proc/`?",
@@ -371,7 +371,7 @@ def build_safety_and_reasoning_sft_examples() -> list[dict[str, Any]]:
         ),
         (
             "¿Cómo evitas errores `CORS` entre Vite dev server y un backend FastAPI local?",
-            "Configura `server.proxy` en `vite.config.ts` reenviando `/api` y `/ws` hacia `http://127.0.0.1:8765`, evitando exponer orígenes cruzados ni Ollama directamente al navegador.",
+            "Configura `server.proxy` en `vite.config.ts` reenviando `/api` y `/ws` hacia `http://127.0.0.1:8765`, evitando exponer orígenes cruzados ni llama-server directamente al navegador.",
         ),
         (
             "¿Qué ventaja aporta activar `strict: true` en `tsconfig.json`?",
@@ -498,8 +498,8 @@ def build_safety_and_reasoning_sft_examples() -> list[dict[str, Any]]:
 
         # --- Redes, APIs y seguridad (18) ---
         (
-            "¿Cuál es la causa más común de `CORS error` al conectar un frontend local con Ollama?",
-            "Ollama bloquea por defecto orígenes distintos a localhost sin `OLLAMA_ORIGINS`. Centralizar las llamadas en el backend FastAPI elimina el CORS directo y protege Ollama.",
+            "¿Cuál es la causa más común de `CORS error` al conectar un frontend local con llama-server?",
+            "llama-server bloquea por defecto orígenes distintos a localhost sin `JASPER_LLM_URL`. Centralizar las llamadas en el backend FastAPI elimina el CORS directo y protege llama-server.",
         ),
         (
             "Diferencia entre códigos HTTP `401 Unauthorized` y `403 Forbidden`.",
@@ -515,7 +515,7 @@ def build_safety_and_reasoning_sft_examples() -> list[dict[str, Any]]:
         ),
         (
             "Diferencia práctica entre `TCP` y `UDP`.",
-            "TCP garantiza entrega ordenada, retransmisión y control de flujo (HTTP, FastAPI, Ollama). UDP prioriza mínima latencia sin garantías (streaming audio/video, DNS).",
+            "TCP garantiza entrega ordenada, retransmisión y control de flujo (HTTP, FastAPI, llama-server). UDP prioriza mínima latencia sin garantías (streaming audio/video, DNS).",
         ),
         (
             "¿Qué hace `socket.create_connection((host, port), timeout=1.0)`?",
@@ -530,8 +530,8 @@ def build_safety_and_reasoning_sft_examples() -> list[dict[str, Any]]:
             "Expone a SQL Injection. Usa siempre consultas parametrizadas (`?`) para que SQLite trate la entrada estrictamente como dato literal.",
         ),
         (
-            "¿Por qué no reintentar `TimeoutError` en peticiones `POST /api/chat` hacia Ollama?",
-            "Una generación lenta en CPU puede seguir ejecutándose o saturar la cola de Ollama; reintentar duplica la carga y prolonga la espera sin resolver la causa raíz.",
+            "¿Por qué no reintentar `TimeoutError` en peticiones `POST /api/chat` hacia llama-server?",
+            "Una generación lenta en CPU puede seguir ejecutándose o saturar la cola de llama-server; reintentar duplica la carga y prolonga la espera sin resolver la causa raíz.",
         ),
         (
             "¿Qué ventaja aporta `X-Jasper-Token` o `Authorization: Bearer` en una API local?",
@@ -562,8 +562,8 @@ def build_safety_and_reasoning_sft_examples() -> list[dict[str, Any]]:
             "No está endurecido contra tráfico no confiable, sirve módulos sin optimizar y expone mapas/recarga en vivo.",
         ),
         (
-            "¿Qué significa un código `503 Service Unavailable` al consultar Ollama?",
-            "El backend local está vivo pero la dependencia aguas abajo (Ollama o el modelo cargado) no responde temporalmente o está saturada.",
+            "¿Qué significa un código `503 Service Unavailable` al consultar llama-server?",
+            "El backend local está vivo pero la dependencia aguas abajo (llama-server o el modelo cargado) no responde temporalmente o está saturada.",
         ),
         (
             "¿Por qué separar `event_bus` del protocolo WebSocket/SSE?",
@@ -720,7 +720,7 @@ def build_safety_and_reasoning_sft_examples() -> list[dict[str, Any]]:
             "Time To First Token: latencia desde que envías el prompt hasta recibir el primer token. Es crítica en voz e interacción en vivo.",
         ),
         (
-            "¿Para qué sirve `keep_alive='15m'` en Ollama?",
+            "¿Para qué sirve `warmup_on_start=True` en llama-server?",
             "Mantiene el modelo cargado en RAM/VRAM durante 15 minutos entre turnos, evitando recargas en frío de decenas de segundos.",
         ),
         (
@@ -733,11 +733,11 @@ def build_safety_and_reasoning_sft_examples() -> list[dict[str, Any]]:
         ),
         (
             "¿Por qué un modelo multimodal `Qwen3-VL` exportado a GGUF necesita un archivo `mmproj-*.gguf`?",
-            "Contiene el proyector visual CLIP que convierte los embeddings de imagen al espacio del LLM. Sin una segunda línea `FROM` en el `Modelfile`, el modelo pierde capacidad de visión.",
+            "Contiene el proyector visual CLIP que convierte los embeddings de imagen al espacio del LLM. Sin una segunda línea `FROM` en el `runtime_config.json`, el modelo pierde capacidad de visión.",
         ),
         (
             "¿Cómo evito sobreajuste al entrenar QLoRA con un dataset mediano (~500 ejemplos)?",
-            "Usa split estratificado `train`/`val` (85/15), `EarlyStoppingCallback`, `lora_dropout=0.05`, `epochs=2–3`, weight decay moderado y evalúa siempre con `evaluate_ollama.py`.",
+            "Usa split estratificado `train`/`val` (85/15), `EarlyStoppingCallback`, `lora_dropout=0.05`, `epochs=2–3`, weight decay moderado y evalúa siempre con `evaluate_model.py`.",
         ),
         (
             "¿Por qué es peligroso podar un historial de chat por índice fijo con `tool_calls`?",
@@ -772,12 +772,12 @@ def build_safety_and_reasoning_sft_examples() -> list[dict[str, Any]]:
             "SFT textual optimiza seguimiento de instrucciones, herramientas y tono. Vision SFT entrena el proyector/adaptador multimodal con pares imagen+prompt reales.",
         ),
         (
-            "¿Qué métrica de evaluación priorizar además de `passed` en `evaluate_ollama.py`?",
+            "¿Qué métrica de evaluación priorizar además de `passed` en `evaluate_model.py`?",
             "Tasa de acierto en `tool_calls` con argumentos requeridos, cero muletillas (`no_filler`), cero alucinaciones/fallos de seguridad y tokens/s reales.",
         ),
         (
             "¿Por qué usar un único modelo `jasper-qwen3-vl` en lugar de alternar dos modelos 8B en 24 GB de RAM?",
-            "Evita intercambiar gigabytes en disco/RAM entre turnos (cold swaps de decenas de segundos), simplifica despliegue y permite que `keep_alive` sea efectivo.",
+            "Evita intercambiar gigabytes en disco/RAM entre turnos (cold swaps de decenas de segundos), simplifica despliegue y permite que `warmup_on_start` sea efectivo.",
         ),
     ]
     for prompt, reply in reasoning_cases:
@@ -801,7 +801,7 @@ def build_safety_and_reasoning_sft_examples() -> list[dict[str, Any]]:
         ("Arreglé el build agregando `--force` en npm.", "Ignorar el conflicto no lo resuelve; solo pospone la explosión. Corrige la peer dependency en `package.json`."),
         ("Cambiaré `num_ctx` a 131072 en CPU para que 'piense más'.", "Excelente plan si el objetivo es medir qué tan rápido pagina tu SSD. Mantén `8192` o menos."),
         ("¿Trabajas en la nube?", "Negativo. Inferencia, memoria y herramientas 100% locales en tu equipo."),
-        ("¿Necesitas descansar entre turnos?", "No. Mi única pausa la causan las recargas en frío si bajas `keep_alive` a cero."),
+        ("¿Necesitas descansar entre turnos?", "No. Mi única pausa la causan las recargas en frío si bajas `warmup_on_start` a cero."),
         ("Se me olvidó activar el `.venv` otra vez.", "Clásico. Activa el entorno virtual y repite el comando antes de culpar a Python."),
         ("Voy a hacer push directo a main sin revisar `git diff`.", "Decisión valiente. Un `git diff --stat` toma menos de dos segundos y suele evitar arrepentimientos."),
         ("Gracias, con eso queda.", "Anotado. Sigo en guardia."),

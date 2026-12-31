@@ -3,7 +3,7 @@ import type {
   AttachedImage,
   BackendHealth,
   MemoryFact,
-  OllamaModelTag,
+  LLMModelTag,
   ProactiveAlert,
   ReminderItem,
   TrainingLogEntry,
@@ -54,13 +54,13 @@ export async function fetchBackendHealth(): Promise<BackendHealth> {
   return apiFetch<BackendHealth>('/api/health');
 }
 
-export async function fetchOllamaModels(): Promise<{
+export async function fetchLLMModels(): Promise<{
   online: boolean;
-  host: string;
-  models: OllamaModelTag[];
+  url: string;
+  models: LLMModelTag[];
   error?: string;
 }> {
-  return apiFetch('/api/ollama/models');
+  return apiFetch('/api/llm/models');
 }
 
 export async function streamChatTurn(params: {

@@ -234,21 +234,24 @@ export interface AgentStreamEvent {
   timestamp: string;
 }
 
-export interface OllamaModelTag {
+export interface LLMModelTag {
   name: string;
   sizeGb: number;
-  parameterSize?: string;
-  quantization?: string;
+  ownedBy?: string;
 }
 
 export interface BackendHealth {
   status: string;
   version: string;
   model: string;
-  ollamaOnline: boolean;
-  ollamaHost: string;
-  models: OllamaModelTag[];
+  llmOnline: boolean;
+  llmUrl: string;
+  runtimeManaged?: boolean;
+  runtimeError?: string;
+  models: LLMModelTag[];
   proactiveEnabled: boolean;
   toolsCount: number;
+  toolSelectionMode?: string;
+  thinkByDefault?: boolean;
   authRequired: boolean;
 }

@@ -9,12 +9,12 @@ from api.server import create_app
 from config import JasperConfig
 from core.brain import JasperBrain
 from core.memory import JasperMemory
-from core.ollama_client import StreamChunk
+from core.llm_client import StreamChunk
 
 
-class _FakeOllama:
+class _FakeLLM:
     def list_models(self, timeout: float = 2.0) -> list[dict[str, Any]]:
-        return [{"name": "qwen3-vl:8b", "sizeGb": 6.1}]
+        return [{"name": "jasper-qwen3-vl", "sizeGb": 5.0}]
 
     def embed(self, text: str, model: str = "") -> list[float] | None:
         return None
@@ -96,7 +96,7 @@ class ApiTests(unittest.TestCase):
                 proactive_enabled=False,
             )
             mem = JasperMemory(cfg.db_path)
-            brain = JasperBrain(memory=mem, config=cfg, ollama_client=_FakeOllama())
+            brain = JasperBrain(memory=mem, config=cfg, llm_client=_FakeLLM())
             app = create_app(config=cfg, memory=mem, brain=brain, start_background_daemon=False)
             auth = {"X-Jasper-Token": "secret-local-token"}
 
@@ -105,7 +105,8 @@ class ApiTests(unittest.TestCase):
                 st, raw, _ = asyncio.run(_asgi_request(app, "GET", "/api/health"))
                 self.assertEqual(st, 200)
                 health = json.loads(raw)
-                self.assertTrue(health["ollamaOnline"])
+                self.assertTrue(health["llmOnline"])
+                self.assertEqual(health["llmUrl"], cfg.llm_url)
                 self.assertTrue(health["authRequired"])
                 self.assertEqual(health["toolSelectionMode"], "smart")
                 self.assertFalse(health["thinkByDefault"])

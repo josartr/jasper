@@ -73,15 +73,21 @@ def _resolve_path(raw_path: str) -> Path:
 class JasperConfig(BaseModel):
     """Configuración validada de J.A.S.P.E.R. v2 (100% local)."""
 
-    # Modelo único y conexión Ollama
-    model: str = Field(default="qwen3-vl:8b")
-    embedding_model: str = Field(default="nomic-embed-text")
-    ollama_host: str = Field(default="http://127.0.0.1:11434")
-    ollama_timeout_sec: float = Field(default=180.0, ge=5.0, le=600.0)
+    # Modelo único local y servidor llama.cpp (OpenAI-compatible)
+    model: str = Field(default="jasper-qwen3-vl")
+    llm_url: str = Field(default="http://127.0.0.1:8080")
+    llm_timeout_sec: float = Field(default=180.0, ge=5.0, le=600.0)
+    auto_start_llm: bool = Field(default=True)
+    llama_server_bin: str = Field(default="llama-server")
+    models_dir: Path = Field(default_factory=lambda: (BASE_DIR / "models").resolve())
+    model_path: str = Field(default="")
+    mmproj_path: str = Field(default="")
+    n_gpu_layers: int = Field(default=0, ge=-1, le=999)
+    llm_threads: int = Field(default=0, ge=0, le=256)
+    embedding_model: str = Field(default="")
     num_ctx: int = Field(default=8192, ge=512, le=131072)
     num_predict: int = Field(default=1024, ge=64, le=8192)
     temperature: float = Field(default=0.25, ge=0.0, le=2.0)
-    keep_alive: str = Field(default="15m")
     think_by_default: bool = Field(default=False)
     warmup_on_start: bool = Field(default=True)
 
@@ -154,27 +160,29 @@ class JasperConfig(BaseModel):
             raise ValueError('JASPER_TOOL_SELECTION debe ser "smart" o "all".')
         return cleaned
 
-    @field_validator("ollama_host")
+    @field_validator("llm_url")
     @classmethod
-    def _validate_ollama_host(cls, value: str) -> str:
+    def _validate_llm_url(cls, value: str) -> str:
         cleaned = value.strip().rstrip("/")
         try:
             parsed = urlsplit(cleaned)
             port = parsed.port
         except ValueError as exc:
-            raise ValueError("OLLAMA_HOST contiene una URL o puerto inválido.") from exc
+            raise ValueError("JASPER_LLM_URL contiene una URL o puerto inválido.") from exc
         if (
             parsed.scheme not in {"http", "https"}
             or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
             or parsed.username is not None
             or parsed.password is not None
-            or parsed.path not in {"", "/"}
+            or parsed.path.rstrip("/") not in {"", "/v1"}
             or parsed.query
             or parsed.fragment
             or (port is not None and not 1 <= port <= 65535)
         ):
-            raise ValueError("OLLAMA_HOST debe apuntar a una instancia local de Ollama.")
-        return cleaned
+            raise ValueError("JASPER_LLM_URL debe apuntar a un servidor local (localhost/127.0.0.1/::1).")
+        host_fmt = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+        return f"{parsed.scheme}://{netloc}"
 
     @field_validator("api_host")
     @classmethod
@@ -198,6 +206,7 @@ class JasperConfig(BaseModel):
 
     def ensure_directories(self) -> None:
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        self.models_dir.mkdir(parents=True, exist_ok=True)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.raw_logs_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -205,14 +214,20 @@ class JasperConfig(BaseModel):
 def load_config() -> JasperConfig:
     """Construye JasperConfig leyendo las variables de entorno actuales."""
     cfg = JasperConfig(
-        model=os.getenv("JASPER_MODEL", "qwen3-vl:8b"),
-        embedding_model=os.getenv("JASPER_EMBEDDING_MODEL", "nomic-embed-text").strip(),
-        ollama_host=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434"),
-        ollama_timeout_sec=_env_float("OLLAMA_TIMEOUT_SEC", 180.0),
+        model=os.getenv("JASPER_MODEL", "jasper-qwen3-vl"),
+        llm_url=os.getenv("JASPER_LLM_URL", "http://127.0.0.1:8080"),
+        llm_timeout_sec=_env_float("JASPER_LLM_TIMEOUT_SEC", 180.0),
+        auto_start_llm=_env_bool("JASPER_AUTO_START_LLM", True),
+        llama_server_bin=os.getenv("JASPER_LLAMA_SERVER_BIN", "llama-server").strip() or "llama-server",
+        models_dir=_resolve_path(os.getenv("JASPER_MODELS_DIR", "models")),
+        model_path=os.getenv("JASPER_MODEL_PATH", "").strip(),
+        mmproj_path=os.getenv("JASPER_MMPROJ_PATH", "").strip(),
+        n_gpu_layers=_env_int("JASPER_GPU_LAYERS", 0),
+        llm_threads=_env_int("JASPER_LLM_THREADS", 0),
+        embedding_model=os.getenv("JASPER_EMBEDDING_MODEL", "").strip(),
         num_ctx=_env_int("JASPER_NUM_CTX", 8192),
         num_predict=_env_int("JASPER_NUM_PREDICT", 1024),
         temperature=_env_float("JASPER_TEMPERATURE", 0.25),
-        keep_alive=os.getenv("JASPER_KEEP_ALIVE", "15m"),
         think_by_default=_env_bool("JASPER_THINK", False),
         warmup_on_start=_env_bool("JASPER_WARMUP_ON_START", True),
         tool_selection_mode=os.getenv("JASPER_TOOL_SELECTION", "smart"),
@@ -257,8 +272,7 @@ def load_config() -> JasperConfig:
 
 CONFIG = load_config()
 
-# SYSTEM_PROMPT canónico único: compartido entre inferencia, entrenamiento QLoRA/DPO,
-# evaluación y Modelfile de Ollama.
+# SYSTEM_PROMPT canónico único: compartido entre inferencia, entrenamiento QLoRA/DPO y evaluación.
 SYSTEM_PROMPT = """Eres J.A.S.P.E.R. (Joint Analytical System for Perception, Execution & Reasoning), un agente autónomo multimodal de ejecución local diseñado para asistir a Arturo en tareas de ingeniería, análisis de sistemas, automatización y gestión operativa.
 
 ## IDENTIDAD Y PERSONALIDAD

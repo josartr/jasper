@@ -1,0 +1,145 @@
+import io
+import json
+import tempfile
+import unittest
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+from config import JasperConfig
+from core.llama_runtime import LlamaServerManager, discover_gguf_pair
+from core.llm_client import (
+    LLMClient,
+    _convert_messages_to_openai,
+    _parse_xml_tool_calls,
+    _validate_localhost_url,
+)
+
+
+class _FakeHTTPResponse(io.BytesIO):
+    def __init__(self, lines: list[bytes]) -> None:
+        super().__init__(b"".join(lines))
+        self.status = 200
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+class LLMRuntimeTests(unittest.TestCase):
+    def test_validate_localhost_url(self) -> None:
+        self.assertEqual(_validate_localhost_url("http://127.0.0.1:8080/v1"), "http://127.0.0.1:8080")
+        self.assertEqual(_validate_localhost_url("http://localhost:8080/"), "http://localhost:8080")
+        self.assertEqual(_validate_localhost_url("http://[::1]:8080/v1/"), "http://[::1]:8080")
+        with self.assertRaises(ValueError):
+            _validate_localhost_url("https://api.openai.com/v1")
+        with self.assertRaises(ValueError):
+            _validate_localhost_url("http://127.0.0.1:8080/custom")
+
+    def test_convert_messages_multimodal_and_tool_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            img = Path(tmp) / "frame.png"
+            img.write_bytes(b"PNGDATA")
+            msgs = [
+                {"role": "system", "content": "SYS"},
+                {"role": "user", "content": "Analiza", "images": [str(img)]},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"function": {"name": "estado_sistema", "arguments": {"detalle": True}}}],
+                },
+                {"role": "tool", "tool_name": "estado_sistema", "content": "CPU 12%"},
+            ]
+            out = _convert_messages_to_openai(msgs)
+            self.assertEqual(out[1]["role"], "user")
+            self.assertIsInstance(out[1]["content"], list)
+            self.assertEqual(out[1]["content"][0], {"type": "text", "text": "Analiza"})
+            self.assertTrue(out[1]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+            call_id = out[2]["tool_calls"][0]["id"]
+            self.assertEqual(json.loads(out[2]["tool_calls"][0]["function"]["arguments"]), {"detalle": True})
+            self.assertEqual(out[3]["tool_call_id"], call_id)
+            self.assertEqual(out[3]["name"], "estado_sistema")
+
+    def test_sse_chat_stream_fragmented_tool_calls_thinking_and_usage(self) -> None:
+        sse_lines = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"plan "},"finish_reason":null}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"<thi"},"finish_reason":null}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"nk>interno</think>Listo."},"finish_reason":null}]}\n\n',
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_42","function":{"name":"estado_","arguments":"{\\"a\\":"}}]},"finish_reason":null}]}\n\n',
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"sistema","arguments":"1}"}}]},"finish_reason":null}]}\n\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+            b'data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":18}}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+        cli = LLMClient(base_url="http://127.0.0.1:8080", max_retries=0)
+        with mock.patch.object(cli, "_open_json", return_value=_FakeHTTPResponse(sse_lines)):
+            resp = cli.chat(
+                model="jasper-qwen3-vl",
+                messages=[{"role": "user", "content": "Estado"}],
+                think=False,
+            )
+        self.assertEqual(resp.content, "Listo.")
+        self.assertIn("plan ", resp.thinking)
+        self.assertIn("interno", resp.thinking)
+        self.assertEqual(len(resp.tool_calls), 1)
+        self.assertEqual(resp.tool_calls[0]["id"], "call_42")
+        self.assertEqual(resp.tool_calls[0]["function"]["name"], "estado_sistema")
+        self.assertEqual(resp.tool_calls[0]["function"]["arguments"], {"a": 1})
+
+    def test_parse_xml_tool_calls_fallback(self) -> None:
+        raw = 'Revisando.\n<tool_call>\n{"name": "estado_sistema", "arguments": {"corto": true}}\n</tool_call>'
+        cleaned, calls = _parse_xml_tool_calls(raw)
+        self.assertEqual(cleaned, "Revisando.")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "estado_sistema")
+        self.assertEqual(calls[0]["function"]["arguments"], {"corto": True})
+
+    def test_post_timeout_does_not_retry(self) -> None:
+        cli = LLMClient(base_url="http://127.0.0.1:8080", max_retries=3)
+        with mock.patch.object(urllib.request, "urlopen", side_effect=TimeoutError("timed out")) as mocked:
+            with self.assertRaises(RuntimeError):
+                cli._open_json("POST", "/v1/chat/completions", payload={"model": "x"})
+            self.assertEqual(mocked.call_count, 1)
+
+    def test_discover_gguf_pair_and_build_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Path(tmp) / "models"
+            models.mkdir()
+            (models / "mmproj-qwen3-f16.gguf").write_bytes(b"mm")
+            (models / "other-7b.gguf").write_bytes(b"o")
+            (models / "jasper-qwen3-vl-q4_k_m.gguf").write_bytes(b"j")
+
+            model_path, mmproj_path = discover_gguf_pair(models)
+            assert model_path is not None and mmproj_path is not None
+            self.assertEqual(model_path.name, "jasper-qwen3-vl-q4_k_m.gguf")
+            self.assertEqual(mmproj_path.name, "mmproj-qwen3-f16.gguf")
+
+            cfg = JasperConfig(
+                models_dir=models,
+                llm_url="http://127.0.0.1:8080",
+                num_ctx=8192,
+                n_gpu_layers=20,
+                llm_threads=6,
+            )
+            mgr = LlamaServerManager(cfg, base_dir=Path(tmp))
+            cmd = mgr.build_command(Path(tmp) / "llama-server", model_path, mmproj_path=mmproj_path)
+            self.assertIn("--model", cmd)
+            self.assertIn(str(model_path), cmd)
+            self.assertIn("--alias", cmd)
+            self.assertIn("jasper-qwen3-vl", cmd)
+            self.assertIn("--jinja", cmd)
+            self.assertIn("--ctx-size", cmd)
+            self.assertIn("8192", cmd)
+            self.assertIn("--mmproj", cmd)
+            self.assertIn(str(mmproj_path), cmd)
+            self.assertIn("--n-gpu-layers", cmd)
+            self.assertIn("20", cmd)
+            self.assertIn("--threads", cmd)
+            self.assertIn("6", cmd)
+
+
+if __name__ == "__main__":
+    unittest.main()

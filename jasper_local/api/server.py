@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from config import BASE_DIR, CONFIG, JasperConfig
 from core.brain import JasperBrain
 from core.events import EventBus
+from core.llama_runtime import LlamaServerManager
 from core.logging_utils import get_logger
 from core.memory import JasperMemory
 from daemon.proactive import ProactiveDaemon
@@ -161,6 +162,7 @@ def create_app(
     mem = memory or JasperMemory(cfg.db_path)
     bus = brain.event_bus if brain is not None else EventBus()
     mcp_manager = MCPClientManager(cfg.mcp_config_path)
+    runtime_mgr = LlamaServerManager(cfg) if (brain is None and cfg.auto_start_llm) else None
 
     if brain is None:
         registry = build_default_registry(cfg.workspace_dir)
@@ -175,13 +177,28 @@ def create_app(
     async def lifespan(_app: FastAPI):
         if start_background_daemon:
             proactive.start()
-            if cfg.warmup_on_start:
+            if runtime_mgr is not None:
+                import threading
+
+                def _boot_runtime() -> None:
+                    ok, msg = runtime_mgr.ensure_started()
+                    if not ok:
+                        logger.warning(msg)
+                    elif cfg.warmup_on_start:
+                        br.warmup(async_bg=False)
+
+                threading.Thread(
+                    target=_boot_runtime, daemon=True, name="jasper-llama-boot"
+                ).start()
+            elif cfg.warmup_on_start:
                 br.warmup(async_bg=True)
         try:
             yield
         finally:
             if start_background_daemon:
                 proactive.stop()
+            if runtime_mgr is not None:
+                runtime_mgr.stop()
             mcp_manager.shutdown()
             if owns_memory:
                 mem.cerrar()
@@ -209,23 +226,25 @@ def create_app(
             raise HTTPException(status_code=401, detail="Token local de J.A.S.P.E.R. inválido o faltante.")
 
     # ------------------------------------------------------------------
-    # Salud, Ollama y Telemetría
+    # Salud, Motor LLM local (llama.cpp) y Telemetría
     # ------------------------------------------------------------------
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        ollama_online = False
+        llm_online = False
         models: list[dict[str, Any]] = []
         try:
             models = br.client.list_models(timeout=2.0)
-            ollama_online = True
+            llm_online = True
         except Exception:
             pass
         return {
             "status": "ok",
             "version": "2.0.0",
             "model": br.model,
-            "ollamaOnline": ollama_online,
-            "ollamaHost": cfg.ollama_host,
+            "llmOnline": llm_online,
+            "llmUrl": cfg.llm_url,
+            "runtimeManaged": bool(runtime_mgr is not None and runtime_mgr.is_managed_running),
+            "runtimeError": runtime_mgr.last_error if runtime_mgr is not None else "",
             "models": models,
             "proactiveEnabled": cfg.proactive_enabled,
             "toolsCount": len(br.registry.names()),
@@ -234,13 +253,13 @@ def create_app(
             "authRequired": bool(cfg.api_token),
         }
 
-    @app.get("/api/ollama/models", dependencies=[Depends(_verify_token)])
-    def ollama_models() -> dict[str, Any]:
+    @app.get("/api/llm/models", dependencies=[Depends(_verify_token)])
+    def llm_models() -> dict[str, Any]:
         try:
             models = br.client.list_models(timeout=4.0)
-            return {"online": True, "host": cfg.ollama_host, "models": models}
+            return {"online": True, "url": cfg.llm_url, "models": models}
         except Exception as exc:
-            return {"online": False, "host": cfg.ollama_host, "models": [], "error": str(exc)}
+            return {"online": False, "url": cfg.llm_url, "models": [], "error": str(exc)}
 
     @app.get("/api/telemetry", dependencies=[Depends(_verify_token)])
     def telemetry() -> dict[str, Any]:

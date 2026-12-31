@@ -1,51 +1,38 @@
-# J.A.S.P.E.R. v2 — Agente Autónomo Multimodal Local (Estilo J.A.R.V.I.S.)
+# J.A.S.P.E.R. v2 — Agente Autónomo Multimodal Local (100% libre de Ollama)
 
-**J.A.S.P.E.R.** (*Joint Analytical System for Perception, Execution & Reasoning*) es un agente autónomo multimodal **100% local y de costo cero**, impulsado por **un único modelo (`jasper-qwen3-vl` / `qwen3-vl:8b` o `4b`)** en **Ollama**, con un **único backend unificado en Python (FastAPI + WebSocket/SSE)** que comparte memoria, herramientas, política de seguridad y vigilancia proactiva entre el **CLI/Voz** y la **Consola Web HUD**.
+**J.A.S.P.E.R.** (*Joint Analytical System for Perception, Execution & Reasoning*) es un agente autónomo multimodal **100% local, sin Ollama y de costo cero**. Ejecuta directamente tu modelo **GGUF + `mmproj`** mediante **`llama.cpp` (`llama-server` auto-gestionado)** con un **único backend unificado en Python (FastAPI + WebSocket/SSE)** compartido entre **CLI/Voz** y la **Consola Web HUD**.
 
 ---
 
 ## Novedades clave en v2
 
-- **Arquitectura unificada (Single Source of Truth):** FastAPI (`jasper_local/api/server.py`) centraliza chat streaming (SSE/WebSocket), memoria, auditoría, alertas y entrenamiento.
-- **Modelo único optimizado (`JASPER_MODEL`):** sin intercambios de múltiples modelos en RAM.
-  - Selección inteligente y compacta de herramientas (`JASPER_TOOL_SELECTION=smart`) para reducir tokens de prefill.
-  - Precarga silenciosa al arrancar (`JASPER_WARMUP_ON_START=true`).
+- **Sin dependencia de Ollama (`llama.cpp` nativo):**
+  - `jasper_local/setup_runtime.py`: descarga los binarios oficiales de `llama-server` (CPU / CUDA / Vulkan / Metal) en `jasper_local/bin/` sin compilar C++.
+  - `jasper_local/core/llama_runtime.py`: autodetecta tu `.gguf` y `mmproj-*.gguf` en `jasper_local/models/` y arranca/detiene `llama-server` automáticamente (con `--jinja`, `--ctx-size`, `--mmproj`, `--n-gpu-layers`).
+  - `jasper_local/core/llm_client.py`: cliente HTTP stdlib OpenAI-compatible (`/v1/chat/completions`) con streaming SSE, visión multimodal, `tool_calls` fragmentados, fallback `<tool_call>` XML y separación de `<think>` / `reasoning_content`.
+- **Modelo único optimizado (`JASPER_MODEL`):**
+  - Selección inteligente y compacta de herramientas (`JASPER_TOOL_SELECTION=smart`).
+  - Warm-up automático al arrancar (`JASPER_WARMUP_ON_START=true`).
   - Razonamiento interno desactivado por defecto en CPU (`JASPER_THINK=false`) y activable bajo demanda con `/profundo` (CLI) o `think: true` (API/WebSocket).
-  - Límite de salida configurable (`JASPER_NUM_PREDICT=1024`).
 - **Autonomía real estilo J.A.R.V.I.S. (20 herramientas nativas):**
-  - **Conciencia temporal y de entorno:** `build_system_prompt()` inyecta fecha/hora local+UTC, día en español, sistema operativo y workspace activo sin alterar el `SYSTEM_PROMPT` canónico de entrenamiento.
-  - **Recordatorios relativos:** `gestionar_recordatorio` soporta `en_minutos` (calculado en Python sobre UTC real) además de `fecha_iso` normalizado a UTC.
-  - **RAG local incremental sobre `workspace/`:** `consultar_proyecto` indexa y busca fragmentos de código/documentación con **SQLite FTS5** (`SCHEMA_VERSION = 3`, sincronización incremental por `mtime` y fallback `LIKE`).
-  - **Diagnóstico de red sin shell:** `diagnostico_red` verifica hostname/IPs locales, disponibilidad y latencia de Ollama, puertos en escucha y resolución DNS opcional.
-  - **Auto-corrección y memoria episódica:** sugerencias internas ante errores recuperables (nunca ante bloqueos de seguridad) y registro automático de episodios tras turnos multi-herramienta exitosos.
-- **Memoria jerárquica de 3 niveles (SQLite WAL):**
-  1. Sesiones y resúmenes compactados (poda segura de pares `tool_call`/`tool`).
-  2. Memoria semántica a largo plazo (`facts` con búsqueda híbrida **FTS5 + embeddings locales** de Ollama) + índice `workspace_chunks_fts`.
-  3. Episodios, auditoría inmutable, recordatorios y alertas proactivas.
-- **Vigilancia proactiva:** `ProactiveDaemon` vigila CPU/RAM/disco (histéresis de 2 muestras + cooldown), recordatorios vencidos y errores nuevos en `workspace/logs/*.log`.
-- **Seguridad defense-in-depth:** `PolicyEngine` desacoplado con tokens TTL vinculados a sesión (sin `input()` bloqueante), confinamiento permanente a `workspace/` contra *path traversal* y *symlinks*, exclusión estricta de `.env`/secretos, sandbox **Docker** opcional para `ejecutar_python`, y lista blanca `shell=False` para `ejecutar_comando`.
-- **Voz y visión mejoradas:** cola TTS por oración (`SpeechQueue`) con **barge-in**, calibración adaptativa de ruido, *wake word* opcional (`"jasper"`), y coordenadas GUI normalizadas `[0..1000]` → resolución real del monitor.
-- **Extensibilidad MCP:** cliente JSON-RPC 2.0 sobre `stdio` (`mcp_servers.json`) para añadir servidores MCP locales.
-- **Pipeline de entrenamiento QLoRA + rsLoRA + DPO v2 (Google Colab T4/L4/A100):**
-  - `training/prompt_format.py`: ChatML + `<tools>` 100% alineado con `Modelfile` (dual `FROM` automático para `modelo` + `mmproj`).
-  - `training/pii_redactor.py`: redacción automática de claves, tokens, emails y rutas personales.
+  - Conciencia temporal/SO/workspace en runtime (`build_system_prompt()`).
+  - Recordatorios relativos (`en_minutos`) y validación ISO-8601 UTC (`gestionar_recordatorio`).
+  - RAG local incremental sobre `workspace/` con **SQLite FTS5** (`consultar_proyecto`).
+  - Diagnóstico de red/puertos sin shell (`diagnostico_red`).
+  - Auto-corrección ante errores recuperables y memoria episódica automática en turnos multi-herramienta.
+- **Memoria jerárquica de 3 niveles (SQLite WAL, `SCHEMA_VERSION = 3`):** sesiones compactadas, hechos semánticos FTS5 + embeddings opcionales (`/v1/embeddings`), `workspace_chunks_fts`, episodios, auditoría inmutable, recordatorios y alertas proactivas.
+- **Seguridad defense-in-depth:** `PolicyEngine` con confirmaciones TTL por sesión, confinamiento permanente a `workspace/`, exclusión estricta de `.env`/secretos, sandbox **Docker** opcional para `ejecutar_python`, y lista blanca `shell=False` para `ejecutar_comando`.
+- **Pipeline QLoRA + rsLoRA + DPO v2 (Google Colab T4/L4/A100):**
   - `training/seed_data/` + `training/seed_dataset.jsonl` (**527 ejemplos SFT**, 318 con `tool_calls`, 209 de replay/seguridad/voz, cobertura **20/20** herramientas) + `training/dpo_seed.jsonl` (**100 pares contrastivos**).
-  - `training/train_qlora.py`: **`rsLoRA` por defecto**, presets automáticos de GPU (`--preset auto|t4|l4|a100`), selector `--model-size 8b|4b`, *assistant-only loss masking*, split estratificado `train/val`, Early Stopping, modos `sft`/`vision-sft`/`dpo`, exportación GGUF + `mmproj` y respaldo automático en Google Drive (`--copy-to-drive-dir`).
-  - `training/jasper_qlora_colab.ipynb`: notebook v2 con celda única de configuración y respaldo en Drive.
-  - `training/evaluate_ollama.py`: evaluación v3 con warm-up automático, selección `smart`/`all`, desglose `by_category` y **30 casos regresivos** (`evaluation_cases.jsonl`).
+  - `training/train_qlora.py`: `rsLoRA`, presets `auto|t4|l4|a100`, `--model-size 8b|4b`, exportación GGUF + `mmproj` + `runtime_config.json` y respaldo automático en Google Drive (`--copy-to-drive-dir`).
+  - `training/jasper_qlora_colab.ipynb`: notebook v2 con celda única de configuración.
+  - `training/evaluate_model.py`: benchmark v3 sobre `llama-server` con warm-up automático, `smart` tools, `by_category` y **30 casos regresivos** (`evaluation_cases.jsonl`).
 
 ---
 
-## Instalación rápida
+## Instalación rápida (Windows / Linux / macOS)
 
-### 1. Descargar el modelo local en Ollama
-```powershell
-ollama pull qwen3-vl:8b
-# Opcional para embeddings semánticos en memoria a largo plazo:
-ollama pull nomic-embed-text
-```
-
-### 2. Instalar el motor Python (`jasper_local/`)
+### 1. Instalar dependencias Python (`jasper_local/`)
 ```powershell
 cd jasper_local
 python -m venv .venv
@@ -54,53 +41,53 @@ pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-### 3. Modos de ejecución
+### 2. Descargar `llama-server` oficial (sin Ollama ni compilar C++)
 ```powershell
-# CLI en texto (con streaming y alertas proactivas)
-python main.py --modo texto
-
-# Voz bidireccional offline (STT faster-whisper + TTS por oración con barge-in)
-python main.py --modo voz
-
-# Manos libres con palabra de activación ("jasper")
-python main.py --modo handsfree
-
-# Servidor web unificado (FastAPI + WebSocket/SSE)
-python main.py --modo web --host 127.0.0.1 --port 8765
+python setup_runtime.py --backend cpu
+# Si tienes GPU NVIDIA:
+# python setup_runtime.py --backend cuda
 ```
 
-Comandos rápidos dentro del CLI: `/profundo`, `/voz`, `/handsfree`, `/texto`, `/estado`, `/memoria`, `/recordatorios`, `/tools`, `/limpiar`, `salir`.
+### 3. Colocar tu modelo `.gguf` (+ `mmproj-*.gguf` para visión)
+Copia ambos archivos `.gguf` dentro de **`jasper_local/models/`** y verifica:
+```powershell
+python setup_runtime.py --check
+```
 
-### 4. Consola Web HUD (opcional)
-En otra terminal desde la raíz del repositorio:
+### 4. Ejecutar J.A.S.P.E.R.
+`llama-server` se inicia y se cierra automáticamente:
+```powershell
+python main.py --modo texto
+# Voz bidireccional offline (STT faster-whisper + TTS con barge-in):
+python main.py --modo voz
+# Manos libres con palabra de activación ("jasper"):
+python main.py --modo handsfree
+# Backend unificado FastAPI + WebSocket/SSE para Consola Web HUD:
+python main.py --modo web --host 127.0.0.1 --port 8765
+```
+Comandos rápidos en CLI: `/profundo`, `/voz`, `/handsfree`, `/texto`, `/estado`, `/memoria`, `/recordatorios`, `/tools`, `/limpiar`, `salir`.
+
+### 5. Consola Web HUD (opcional)
+Desde la raíz del repositorio:
 ```powershell
 npm install
 npm run dev
 ```
-Abre [http://localhost:3000](http://localhost:3000). Vite redirige automáticamente `/api` y `/ws` al motor Python (`127.0.0.1:8765`). Si compilas con `npm run build`, FastAPI sirve `dist/` directamente desde `http://127.0.0.1:8765`.
+Abre [http://localhost:3000](http://localhost:3000).
 
 ---
 
 ## Entrenamiento QLoRA + rsLoRA + DPO v2 en Google Colab
 
-1. **Compilar y validar datasets localmente (opcional):**
+1. Abre [jasper_qlora_colab.ipynb](jasper_local/training/jasper_qlora_colab.ipynb) con entorno **GPU (T4 / L4 / A100)**.
+2. Ajusta `MODEL_SIZE` (`"8b"` o `"4b"`), deja `GPU_PRESET = "auto"`, `QUANT = "q4_k_m"` y `SAVE_TO_DRIVE = True`.
+3. Ejecuta las celdas 1 a 7 en orden.
+4. Descarga los `.gguf` (`modelo` + `mmproj-*`) desde Google Drive a `jasper_local/models/`.
+5. Evalúa el modelo único con los 30 casos regresivos (con `llama-server` activo):
    ```powershell
    cd jasper_local
-   python training/dataset_builder.py
+   python training/evaluate_model.py --model jasper-qwen3-vl
    ```
-   Genera `dataset_train.jsonl`, `dataset_val.jsonl`, `dataset_final.jsonl` y `dpo_dataset.jsonl` (y permite curar logs reales con `--review` o desde la pestaña **Entrenamiento QLoRA** de la Consola Web).
-
-2. **Entrenar en Colab:** abre [jasper_qlora_colab.ipynb](jasper_local/training/jasper_qlora_colab.ipynb) con entorno **GPU (T4 / L4 / A100)**, ajusta `MODEL_SIZE` (`"8b"` o `"4b"`), `GPU_PRESET` (`"auto"`), `QUANT` (`"q4_k_m"`) y `SAVE_TO_DRIVE = True`, y ejecuta las celdas en orden (**SFT → DPO → exportación GGUF + `mmproj` → respaldo en Drive**).
-
-3. **Importar y evaluar el modelo único en Ollama:**
-   Descarga los archivos `.gguf` (`modelo` + `mmproj-*`) y `Modelfile` desde Google Drive a `jasper_local/training/` y ejecuta:
-   ```powershell
-   cd jasper_local\training
-   ollama create jasper-qwen3-vl -f Modelfile
-   cd ..
-   python training/evaluate_ollama.py --model jasper-qwen3-vl
-   ```
-   La evaluación v3 realiza warm-up automático, usa selección `smart` de herramientas y valida los **30 casos regresivos**. Una vez validado, configura `JASPER_MODEL=jasper-qwen3-vl` en `jasper_local/.env`.
 
 ---
 
@@ -109,4 +96,4 @@ Abre [http://localhost:3000](http://localhost:3000). Vite redirige automáticame
 cd jasper_local
 python -m unittest discover -s tests -v
 ```
-El flujo `.github/workflows/ci.yml` ejecuta validación de compilación, tests unitarios/integración de API, compilación de datasets, validación JSON del notebook Colab, `npm run lint` y `npm run build`.
+El flujo `.github/workflows/ci.yml` valida compilación Python, tests unitarios/API, compilación de datasets, JSON del notebook Colab, `npm run lint` y `npm run build`.

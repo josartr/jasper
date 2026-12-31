@@ -1,22 +1,26 @@
 # J.A.S.P.E.R. Local v2 (`jasper_local/`)
 
-Núcleo unificado de agente autónomo multimodal local con **modelo único (`JASPER_MODEL`)**, **FastAPI + WebSocket/SSE**, **SQLite WAL + FTS5/embeddings + RAG de `workspace/`**, **PolicyEngine**, **ProactiveDaemon**, **MCP stdio**, voz con *barge-in* y pipeline **QLoRA + rsLoRA + Vision SFT + DPO v2**.
+Núcleo unificado de agente autónomo multimodal local **100% libre de Ollama**: ejecuta directamente **GGUF + `mmproj`** con **`llama.cpp` (`llama-server` auto-gestionado)**, **FastAPI + WebSocket/SSE**, **SQLite WAL + FTS5 + RAG de `workspace/`**, **PolicyEngine**, **ProactiveDaemon**, **MCP stdio**, voz con *barge-in* y pipeline **QLoRA + rsLoRA + DPO v2**.
 
 ## Estructura
 ```text
 jasper_local/
 ├── main.py                      # Punto de entrada: --modo texto|voz|handsfree|web (+ /profundo)
+├── setup_runtime.py             # Descarga llama-server oficial (cpu|cuda|vulkan|metal) en bin/
 ├── config.py                    # Pydantic v2 + SYSTEM_PROMPT canónico + contexto runtime (reloj/SO/workspace)
+├── bin/                         # Binario llama-server local (ignorado en git)
+├── models/                      # Archivos .gguf y mmproj-*.gguf locales (ignorado en git)
 ├── core/
-│   ├── brain.py                 # Motor agéntico único, warm-up, auto-corrección, episodios automáticos y poda tool-safe
-│   ├── memory.py                # SQLite WAL (SCHEMA_VERSION=3): sesiones, FTS5/embeddings, workspace_chunks_fts, auditoría, alertas
+│   ├── brain.py                 # Motor agéntico único, warm-up, auto-corrección y episodios automáticos
+│   ├── llm_client.py            # Cliente HTTP stdlib OpenAI-compatible (SSE, tools, visión, <think>)
+│   ├── llama_runtime.py         # LlamaServerManager: autodescubrimiento GGUF/mmproj y ciclo de vida
+│   ├── memory.py                # SQLite WAL (SCHEMA_VERSION=3): sesiones, FTS5, workspace_chunks_fts, auditoría
 │   ├── policy.py                # PolicyEngine y ConfirmationGate desacoplados
-│   ├── ollama_client.py         # Cliente HTTP stdlib NDJSON + warmup_model() + ThinkTagSplitter
 │   ├── events.py                # EventBus thread-safe (sync + asyncio)
 │   └── logging_utils.py         # Logging estructurado y TurnMetrics
 ├── tools/
 │   ├── registry.py              # ToolSpec y ToolRegistry (20 herramientas + selección smart/all compacta)
-│   ├── workspace_tools.py       # Confinamiento, parcheo, búsqueda, consultar_proyecto (RAG FTS5), sintaxis, Docker sandbox
+│   ├── workspace_tools.py       # Confinamiento, parcheo, búsqueda, consultar_proyecto (RAG FTS5), Docker sandbox
 │   ├── system_tools.py          # Telemetría multiplataforma, procesos, diagnostico_red, GUI [0..1000]
 │   ├── engineering_tools.py     # Git + comandos con allowlist (shell=False)
 │   ├── memory_tools.py          # Memoria semántica y recordatorios relativos (en_minutos / ISO UTC)
@@ -24,13 +28,13 @@ jasper_local/
 ├── daemon/
 │   └── proactive.py             # Vigilancia CPU/RAM/disco, recordatorios y log watcher
 ├── api/
-│   └── server.py                # Backend unificado FastAPI + WebSocket/SSE
+│   └── server.py                # Backend unificado FastAPI + WebSocket/SSE (/api/health, /api/llm/models)
 ├── modules/
 │   ├── vision.py                # Captura mss + metadatos + coord_space 0..1000
 │   ├── voice.py                 # faster-whisper + calibración adaptativa + SpeechQueue
 │   └── tools_windows.py         # Capa de compatibilidad
 ├── training/
-│   ├── prompt_format.py         # ChatML + <tools> + render_modelfile() dual FROM (GGUF + mmproj)
+│   ├── prompt_format.py         # ChatML + <tools> + render_runtime_config()
 │   ├── pii_redactor.py          # Redacción automática de secretos/PII
 │   ├── seed_data/               # Paquete modular (agent_scenarios, safety_and_reasoning, dpo_pairs)
 │   ├── generate_synthetic_dataset.py # Validación estricta (20/20 tools, args, 0 muletillas, 0 duplicados)
@@ -38,15 +42,15 @@ jasper_local/
 │   ├── dpo_seed.jsonl           # 100 pares DPO contrastivos únicos
 │   ├── dataset_builder.py       # Split estratificado train/val + DPO dedup/filtro + vision + --review
 │   ├── train_qlora.py           # rsLoRA, presets auto/t4/l4/a100, --model-size 8b|4b, Drive backup
-│   ├── jasper_qlora_colab.ipynb # Notebook Google Colab v2 con config única y respaldo en Drive
-│   ├── Modelfile.template       # Plantilla alineada con prompt_format.py
-│   ├── evaluate_ollama.py       # Benchmark automático v3 (warm-up, smart tools, by_category)
+│   ├── jasper_qlora_colab.ipynb # Notebook Google Colab v2 sin Ollama
+│   ├── evaluate_model.py        # Benchmark automático v3 sobre llama-server (warm-up, smart, by_category)
 │   └── evaluation_cases.jsonl   # 30 casos regresivos
-└── tests/                       # Suite unittest completa (core, daemon, API, training)
+└── tests/                       # Suite unittest completa (runtime llama.cpp, core, daemon, API, training)
 ```
 
-## Ejecución de tests
+## Comandos principales
 ```bash
+python3 setup_runtime.py --check
 python3 -m compileall -q .
 python3 -m unittest discover -s tests -v
 python3 training/dataset_builder.py

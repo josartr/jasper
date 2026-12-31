@@ -74,7 +74,7 @@ export function TrainingView() {
               Entrenamiento QLoRA & DPO (Google Colab)
             </h1>
             <p className="mt-1 text-xs text-[#8B98A5]">
-              Curación local con redacción automática PII, split estratificado train/val y exportación GGUF lista para Ollama.
+              Curación local con redacción automática PII, split estratificado train/val y exportación GGUF lista para llama.cpp.
             </p>
           </div>
           <div className="flex items-center gap-2">

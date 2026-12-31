@@ -7,10 +7,10 @@ from typing import Any, Iterator
 from config import JasperConfig
 from core.brain import JasperBrain, prune_history_tool_safe
 from core.memory import JasperMemory
-from core.ollama_client import StreamChunk, ThinkTagSplitter
+from core.llm_client import StreamChunk, ThinkTagSplitter
 
 
-class _FakeOllamaClient:
+class _FakeLLMClient:
     def __init__(self, scripted_rounds: list[list[StreamChunk]]) -> None:
         self._rounds = list(scripted_rounds)
         self.calls: list[dict[str, Any]] = []
@@ -69,7 +69,7 @@ class BrainTests(unittest.TestCase):
                 redact_pii_in_logs=True,
             )
             mem = JasperMemory(cfg.db_path)
-            fake = _FakeOllamaClient(
+            fake = _FakeLLMClient(
                 [
                     [
                         StreamChunk(
@@ -85,7 +85,7 @@ class BrainTests(unittest.TestCase):
                 ]
             )
             try:
-                brain = JasperBrain(memory=mem, config=cfg, ollama_client=fake, session_id="s1")
+                brain = JasperBrain(memory=mem, config=cfg, llm_client=fake, session_id="s1")
                 res = brain.procesar_turno("Revisa estado con clave sk-1234567890abcdef123456")
                 self.assertEqual(res.reply, "CPU nominal.")
                 self.assertEqual(res.thinking, "necesito telemetria")
@@ -111,9 +111,9 @@ class BrainTests(unittest.TestCase):
                     done=True,
                 )
             ]
-            fake = _FakeOllamaClient([repeat_call, repeat_call, repeat_call, repeat_call])
+            fake = _FakeLLMClient([repeat_call, repeat_call, repeat_call, repeat_call])
             try:
-                brain = JasperBrain(memory=mem, config=cfg, ollama_client=fake, session_id="loop")
+                brain = JasperBrain(memory=mem, config=cfg, llm_client=fake, session_id="loop")
                 res = brain.procesar_turno("loop")
                 self.assertIn("bucle repetitivo", res.reply.lower())
             finally:
@@ -133,9 +133,9 @@ class BrainTests(unittest.TestCase):
             mem = JasperMemory(cfg.db_path)
             warmed: list[str] = []
 
-            class _WarmFake(_FakeOllamaClient):
-                def warmup_model(self, model_name: str, keep_alive: str = "15m") -> bool:
-                    warmed.append(f"{model_name}:{keep_alive}")
+            class _WarmFake(_FakeLLMClient):
+                def warmup_model(self, model_name: str) -> bool:
+                    warmed.append(model_name)
                     return True
 
             fake = _WarmFake(
@@ -145,9 +145,9 @@ class BrainTests(unittest.TestCase):
                 ]
             )
             try:
-                brain = JasperBrain(memory=mem, config=cfg, ollama_client=fake, session_id="single")
+                brain = JasperBrain(memory=mem, config=cfg, llm_client=fake, session_id="single")
                 self.assertTrue(brain.warmup(async_bg=False))
-                self.assertEqual(warmed, ["jasper-qwen3-vl:15m"])
+                self.assertEqual(warmed, ["jasper-qwen3-vl"])
 
                 # En modo voz usa el mismo modelo único, think=False y solo core tools
                 res1 = brain.procesar_turno("¿estás ahí?", modo_voz=True)
@@ -173,7 +173,7 @@ class BrainTests(unittest.TestCase):
             root = Path(tmp)
             cfg = JasperConfig(db_path=root / "m.db", workspace_dir=root / "ws")
             mem = JasperMemory(cfg.db_path)
-            fake = _FakeOllamaClient(
+            fake = _FakeLLMClient(
                 [
                     [
                         StreamChunk(
@@ -194,7 +194,7 @@ class BrainTests(unittest.TestCase):
                 ]
             )
             try:
-                brain = JasperBrain(memory=mem, config=cfg, ollama_client=fake, session_id="ep1")
+                brain = JasperBrain(memory=mem, config=cfg, llm_client=fake, session_id="ep1")
                 res = brain.procesar_turno("Revisa estado y lista el workspace")
                 self.assertEqual(res.metrics["tool_calls_count"], 2)
                 episodes = mem.listar_episodios()
@@ -210,7 +210,7 @@ class BrainTests(unittest.TestCase):
             root = Path(tmp)
             cfg = JasperConfig(db_path=root / "m.db", workspace_dir=root / "ws")
             mem = JasperMemory(cfg.db_path)
-            fake = _FakeOllamaClient(
+            fake = _FakeLLMClient(
                 [
                     # Turno 1: archivo inexistente -> debe recibir hint de recuperación en ronda 2
                     [
@@ -251,7 +251,7 @@ class BrainTests(unittest.TestCase):
                 ]
             )
             try:
-                brain = JasperBrain(memory=mem, config=cfg, ollama_client=fake, session_id="rec1")
+                brain = JasperBrain(memory=mem, config=cfg, llm_client=fake, session_id="rec1")
                 brain.procesar_turno("Lee no_existe_123.py")
                 round2_msgs = fake.calls[1]["messages"]
                 tool_msgs_1 = [m for m in round2_msgs if m.get("role") == "tool"]

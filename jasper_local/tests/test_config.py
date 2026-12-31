@@ -4,14 +4,15 @@ from config import JasperConfig, build_system_prompt, SYSTEM_PROMPT
 
 
 class ConfigTests(unittest.TestCase):
-    def test_rejects_remote_ollama_host(self) -> None:
+    def test_rejects_remote_llm_url(self) -> None:
         with self.assertRaises(ValueError):
-            JasperConfig(ollama_host="https://example.com:11434")
+            JasperConfig(llm_url="https://example.com:8080")
 
-    def test_accepts_localhost_variants(self) -> None:
-        for host in ("http://127.0.0.1:11434", "http://localhost:11434", "http://[::1]:11434"):
-            cfg = JasperConfig(ollama_host=host)
-            self.assertEqual(cfg.ollama_host, host)
+    def test_accepts_localhost_variants_and_strips_v1(self) -> None:
+        for host in ("http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"):
+            cfg = JasperConfig(llm_url=host)
+            self.assertEqual(cfg.llm_url, host)
+        self.assertEqual(JasperConfig(llm_url="http://127.0.0.1:8080/v1").llm_url, "http://127.0.0.1:8080")
 
     def test_build_system_prompt_injects_context(self) -> None:
         prompt = build_system_prompt(
@@ -29,6 +30,8 @@ class ConfigTests(unittest.TestCase):
     def test_single_model_defaults_and_tool_selection_validation(self) -> None:
         cfg = JasperConfig()
         self.assertFalse(hasattr(cfg, "fast_model"))
+        self.assertEqual(cfg.model, "jasper-qwen3-vl")
+        self.assertTrue(cfg.auto_start_llm)
         self.assertFalse(cfg.think_by_default)
         self.assertTrue(cfg.warmup_on_start)
         self.assertEqual(cfg.tool_selection_mode, "smart")

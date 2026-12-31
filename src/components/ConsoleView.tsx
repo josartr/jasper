@@ -11,7 +11,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { downscaleImageForQwen } from '../lib/ollamaClient.ts';
+import { downscaleImageForQwen } from '../lib/llmClient.ts';
 import type { AttachedImage, ChatMessage } from '../types/jasper.ts';
 import { MarkdownRenderer } from './MarkdownRenderer.tsx';
 import { SecurityGateCard } from './SecurityGateCard.tsx';
@@ -37,10 +37,10 @@ interface ConsoleViewProps {
   sending: boolean;
   confirmingToken: string | null;
   autoSpeak: boolean;
-  ollamaModel: string;
-  ollamaUrl: string;
-  ollamaStatus: 'checking' | 'online' | 'offline';
-  onRetryOllama: () => void;
+  llmModel: string;
+  llmUrl: string;
+  llmStatus: 'checking' | 'online' | 'offline';
+  onRetryLlm: () => void;
   onOpenPythonSetup: () => void;
   onToggleAutoSpeak: () => void;
   onSendMessage: (payload: {
@@ -91,10 +91,10 @@ export function ConsoleView({
   sending,
   confirmingToken,
   autoSpeak,
-  ollamaModel,
-  ollamaUrl,
-  ollamaStatus,
-  onRetryOllama,
+  llmModel,
+  llmUrl,
+  llmStatus,
+  onRetryLlm,
   onOpenPythonSetup,
   onToggleAutoSpeak,
   onSendMessage,
@@ -301,25 +301,24 @@ export function ConsoleView({
       {/* Conversation Viewport */}
       <div className="flex-1 overflow-y-auto px-6 py-6">
         <div className="max-w-4xl mx-auto space-y-6">
-          {ollamaStatus === 'offline' && (
+          {llmStatus === 'offline' && (
             <div className="rounded-lg border border-[#3B2A1A] bg-[#14110E] p-4 flex flex-wrap items-center justify-between gap-4">
               <div className="space-y-1 max-w-2xl">
                 <div className="text-xs font-display font-semibold text-[#F59E0B]">
-                  Ollama local no detectado en {ollamaUrl}
+                  Servidor local llama-server no detectado en {llmUrl}
                 </div>
                 <p className="text-xs leading-relaxed text-[#CBD5E1]">
-                  Esta aplicación opera 100% en modo local y costo cero sin APIs en la nube. En tu PC ejecuta{' '}
-                  <code className="font-mono text-[#F8FAFC]">ollama pull {ollamaModel}</code> y{' '}
-                  <code className="font-mono text-[#F8FAFC]">
-                    $env:OLLAMA_ORIGINS=&quot;*&quot;; ollama serve
-                  </code>{' '}
-                  para enlazar la consola, o descarga tu script Python autónomo.
+                  Esta aplicación opera 100% local y sin Ollama. Ejecuta{' '}
+                  <code className="font-mono text-[#F8FAFC]">python setup_runtime.py</code>, copia tu{' '}
+                  <code className="font-mono text-[#F8FAFC]">.gguf</code> en{' '}
+                  <code className="font-mono text-[#F8FAFC]">jasper_local/models/</code> y arranca{' '}
+                  <code className="font-mono text-[#F8FAFC]">python main.py --modo web</code>.
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={onRetryOllama}
+                  onClick={onRetryLlm}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#334155] bg-[#161E29] hover:bg-[#1E293B] text-xs font-medium text-[#E2E8F0] transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <PlugZap className="w-3.5 h-3.5 text-[#38BDF8]" />
@@ -330,7 +329,7 @@ export function ConsoleView({
                   onClick={onOpenPythonSetup}
                   className="px-3 py-1.5 rounded-md bg-[#0284C7] hover:bg-[#0369A1] text-xs font-semibold text-white transition-colors whitespace-nowrap cursor-pointer"
                 >
-                  Abrir Python · Ollama
+                  Abrir Motor · llama.cpp
                 </button>
               </div>
             </div>
@@ -343,7 +342,7 @@ export function ConsoleView({
                   En línea. Ejecución local a costo cero.
                 </h1>
                 <p className="text-sm sm:text-[15px] leading-relaxed text-[#94A3B8]">
-                  Inferencia multimodal directa contra Ollama (<span className="font-mono text-[#CBD5E1]">{ollamaModel}</span>), voz nativa del navegador, telemetría del nodo local y confirmación obligatoria antes de acciones destructivas.
+                  Inferencia multimodal directa con <span className="font-mono text-[#CBD5E1]">llama.cpp</span> (<span className="font-mono text-[#CBD5E1]">{llmModel}</span>), sin Ollama, voz offline, telemetría del nodo local y confirmación obligatoria antes de acciones destructivas.
                 </p>
               </div>
 
@@ -465,7 +464,7 @@ export function ConsoleView({
                 <div className="rounded-lg border border-[#1E293B] bg-[#111720] p-5">
                   <div className="flex items-center gap-2.5 text-sm text-[#94A3B8]">
                     <Loader2 className="w-4 h-4 animate-spin text-[#38BDF8]" />
-                    <span>Inferencia local en curso con {ollamaModel}...</span>
+                    <span>Inferencia local en curso con {llmModel}...</span>
                   </div>
                 </div>
               )}
@@ -507,7 +506,7 @@ export function ConsoleView({
                     {attachedImage.name}
                   </p>
                   <p className="text-[11px] font-mono text-[#64748B]">
-                    Optimizada a máx. 1280px JPEG para {ollamaModel}
+                    Optimizada a máx. 1280px JPEG para {llmModel}
                   </p>
                 </div>
               </div>
@@ -535,7 +534,7 @@ export function ConsoleView({
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
               rows={2}
-              placeholder="Escribe una orden técnica para Ollama local, pega una captura con Ctrl+V o arrastra una imagen..."
+              placeholder="Escribe una orden técnica para llama-server local, pega una captura con Ctrl+V o arrastra una imagen..."
               className="w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-sm text-[#F1F5F9] placeholder:text-[#64748B] focus:outline-none"
             />
 

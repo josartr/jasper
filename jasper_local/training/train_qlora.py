@@ -29,7 +29,7 @@ BASE_DIR = TRAINING_DIR.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from training.prompt_format import format_qwen3_chatml, get_canonical_tools, render_modelfile
+from training.prompt_format import format_qwen3_chatml, get_canonical_tools, render_runtime_config
 
 MODEL_PRESETS: dict[str, str] = {
     "8b": "unsloth/Qwen3-VL-8B-Instruct-unsloth-bnb-4bit",
@@ -285,7 +285,7 @@ def _load_model(
     return model, tokenizer
 
 
-def _save_manifest_and_modelfile(
+def _save_manifest_and_runtime_config(
     args: argparse.Namespace,
     examples_count: int,
     val_count: int,
@@ -331,8 +331,17 @@ def _save_manifest_and_modelfile(
     )
 
     gguf_name = f"./jasper-qwen3-vl-{args.quant}.gguf"
-    modelfile_txt = render_modelfile(gguf_filename=gguf_name, num_ctx=8192, temperature=0.25)
-    (args.output_dir / "Modelfile").write_text(modelfile_txt, encoding="utf-8")
+    rt_cfg = render_runtime_config(
+        gguf_filename=gguf_name,
+        num_ctx=8192,
+        temperature=0.25,
+        quant=args.quant,
+        model_size=args.model_size,
+    )
+    (args.output_dir / "runtime_config.json").write_text(
+        json.dumps(rt_cfg, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
 
 def _run_sft(args: argparse.Namespace, torch_mod: Any) -> None:
@@ -436,7 +445,7 @@ def _run_sft(args: argparse.Namespace, torch_mod: Any) -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(args.output_dir))
     tokenizer.save_pretrained(str(args.output_dir))
-    _save_manifest_and_modelfile(args, len(train_ds), val_count, torch_mod)
+    _save_manifest_and_runtime_config(args, len(train_ds), val_count, torch_mod)
     _maybe_export_gguf(model, tokenizer, args)
 
 
@@ -517,7 +526,7 @@ def _run_vision_sft(args: argparse.Namespace, torch_mod: Any) -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(args.output_dir))
     tokenizer.save_pretrained(str(args.output_dir))
-    _save_manifest_and_modelfile(args, len(converted), 0, torch_mod)
+    _save_manifest_and_runtime_config(args, len(converted), 0, torch_mod)
     _maybe_export_gguf(model, tokenizer, args)
 
 
@@ -592,7 +601,7 @@ def _run_dpo(args: argparse.Namespace, torch_mod: Any) -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(args.output_dir))
     tokenizer.save_pretrained(str(args.output_dir))
-    _save_manifest_and_modelfile(args, len(formatted), 0, torch_mod)
+    _save_manifest_and_runtime_config(args, len(formatted), 0, torch_mod)
     _maybe_export_gguf(model, tokenizer, args)
 
 
@@ -616,17 +625,22 @@ def _maybe_export_gguf(model: Any, tokenizer: Any, args: argparse.Namespace) -> 
 
     export_dir.mkdir(parents=True, exist_ok=True)
     if main_gguf is not None:
-        modelfile_txt = render_modelfile(
+        rt_cfg = render_runtime_config(
             gguf_filename=f"./{main_gguf.name}",
             mmproj_filename=f"./{mmproj_file.name}" if mmproj_file else None,
             num_ctx=8192,
             temperature=0.25,
+            quant=args.quant,
+            model_size=args.model_size,
         )
-        (export_dir / "Modelfile").write_text(modelfile_txt, encoding="utf-8")
+        (export_dir / "runtime_config.json").write_text(
+            json.dumps(rt_cfg, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     else:
-        modelfile_src = args.output_dir / "Modelfile"
-        if modelfile_src.is_file():
-            (export_dir / "Modelfile").write_text(modelfile_src.read_text(encoding="utf-8"), encoding="utf-8")
+        rt_src = args.output_dir / "runtime_config.json"
+        if rt_src.is_file():
+            (export_dir / "runtime_config.json").write_text(rt_src.read_text(encoding="utf-8"), encoding="utf-8")
 
     print(f"Exportación completada en {export_dir}.")
     if main_gguf:
@@ -641,17 +655,17 @@ def _maybe_export_gguf(model: Any, tokenizer: Any, args: argparse.Namespace) -> 
         for gfile in gguf_files:
             shutil.copy2(gfile, drive_dir / gfile.name)
             copied.append(gfile.name)
-        modelfile_out = export_dir / "Modelfile"
-        if modelfile_out.is_file():
-            shutil.copy2(modelfile_out, drive_dir / "Modelfile")
-            copied.append("Modelfile")
+        rt_out = export_dir / "runtime_config.json"
+        if rt_out.is_file():
+            shutil.copy2(rt_out, drive_dir / "runtime_config.json")
+            copied.append("runtime_config.json")
         manifest_out = args.output_dir / "training_manifest.json"
         if manifest_out.is_file():
             shutil.copy2(manifest_out, drive_dir / "training_manifest.json")
             copied.append("training_manifest.json")
         print(f"[Drive] Artefactos respaldados en {drive_dir}: {', '.join(copied)}")
 
-    print("Ejecuta: ollama create jasper-qwen3-vl -f Modelfile")
+    print("Copia los .gguf a jasper_local/models/ y ejecuta: python setup_runtime.py && python main.py")
 
 
 def resolve_training_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -680,7 +694,7 @@ def resolve_training_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.set_defaults(use_rslora=True)
     parser.add_argument("--beta", type=float, default=0.1, help="Beta para DPO.")
     parser.add_argument("--quant", type=str, default="q4_k_m")
-    parser.add_argument("--copy-to-drive-dir", type=Path, default=None, help="Carpeta Google Drive para respaldar GGUF/Modelfile.")
+    parser.add_argument("--copy-to-drive-dir", type=Path, default=None, help="Carpeta Google Drive para respaldar GGUF/runtime_config.json.")
     parser.add_argument("--full-loss", action="store_true", help="Desactiva assistant-only loss masking.")
     parser.add_argument("--no-tools-in-prompt", action="store_true", help="No inyecta bloque <tools> en system.")
     parser.add_argument("--finetune-vision", action="store_true", help="Descongela capas visuales en SFT.")

@@ -14,7 +14,7 @@ from config import CONFIG, JasperConfig, SYSTEM_PROMPT, build_system_prompt
 from core.events import AgentEvent, EventBus
 from core.logging_utils import TurnMetrics, get_logger
 from core.memory import JasperMemory
-from core.ollama_client import OllamaClient
+from core.llm_client import LLMClient
 from core.policy import ConfirmationRequest, PolicyEngine, summarize_args
 from modules.vision import cleanup_temp_captures
 from tools import ToolContext, ToolRegistry, build_default_registry
@@ -145,7 +145,7 @@ class JasperBrain:
         self,
         memory: JasperMemory,
         config: JasperConfig | None = None,
-        ollama_client: OllamaClient | None = None,
+        llm_client: LLMClient | None = None,
         policy: PolicyEngine | None = None,
         registry: ToolRegistry | None = None,
         event_bus: EventBus | None = None,
@@ -156,9 +156,9 @@ class JasperBrain:
         self.memory = memory
         self.model = model or self.config.model
         self.session_id = session_id
-        self.client = ollama_client or OllamaClient(
-            host=self.config.ollama_host,
-            timeout_sec=self.config.ollama_timeout_sec,
+        self.client = llm_client or LLMClient(
+            base_url=self.config.llm_url,
+            timeout_sec=self.config.llm_timeout_sec,
         )
         self.event_bus = event_bus or EventBus()
         self.policy = policy or PolicyEngine(audit_callback=self.memory.registrar_auditoria)
@@ -181,18 +181,19 @@ class JasperBrain:
             self.memory.cargar_historial(session_id, limite=self.config.max_history_messages)
         )
 
-    def verificar_ollama(self) -> bool:
-        """Verifica conexión con Ollama local y disponibilidad del modelo configurado."""
+    def verificar_llm(self) -> bool:
+        """Verifica conexión con el servidor local llama.cpp (OpenAI-compatible) y modelo cargado."""
         try:
-            if self.client.has_model(self.model):
-                return True
-            print(f"J.A.S.P.E.R.: Modelo '{self.model}' no está instalado en Ollama.")
-            print(f"Ejecuta: ollama pull {self.model}")
+            if hasattr(self.client, "is_healthy") and self.client.is_healthy(timeout=2.0):
+                if self.client.has_model(self.model):
+                    return True
+            print(f"J.A.S.P.E.R.: Modelo '{self.model}' no está disponible en {self.config.llm_url}.")
+            print("Coloca tu archivo .gguf (y mmproj-*.gguf) en jasper_local/models/ y ejecuta python setup_runtime.py.")
             return False
         except Exception as exc:
             print(
-                f"J.A.S.P.E.R.: Ollama no responde en {self.config.ollama_host} ({exc}). "
-                "Inicia Ollama y reintenta."
+                f"J.A.S.P.E.R.: Servidor LLM local no responde en {self.config.llm_url} ({exc}). "
+                "Verifica `python setup_runtime.py --check`."
             )
             return False
 
@@ -202,14 +203,14 @@ class JasperBrain:
         self.historial = [{"role": "system", "content": SYSTEM_PROMPT}]
 
     def warmup(self, async_bg: bool = False) -> bool:
-        """Precarga el modelo único en RAM/VRAM sin generar tokens."""
+        """Verifica/espera a que el modelo único termine de cargarse en RAM/VRAM."""
         warmup_fn = getattr(self.client, "warmup_model", None)
         if not callable(warmup_fn):
             return False
 
         def _do_warmup() -> bool:
             try:
-                return bool(warmup_fn(self.model, keep_alive=self.config.keep_alive))
+                return bool(warmup_fn(self.model))
             except Exception as exc:
                 logger.debug("Warmup omitido: %s", exc)
                 return False
@@ -361,7 +362,7 @@ class JasperBrain:
         )
 
         use_smart = self.config.tool_selection_mode == "smart"
-        ollama_tools = self.registry.select_tools_for_query(
+        llm_tools = self.registry.select_tools_for_query(
             entrada_usuario,
             mode=self.config.tool_selection_mode,
             has_image=has_image,
@@ -383,8 +384,7 @@ class JasperBrain:
                 for chunk in self.client.chat_stream(
                     model=active_model,
                     messages=self.historial,
-                    tools=ollama_tools,
-                    keep_alive=self.config.keep_alive,
+                    tools=llm_tools,
                     options={
                         "num_ctx": self.config.num_ctx,
                         "num_predict": self.config.num_predict,
@@ -461,7 +461,7 @@ class JasperBrain:
                             session_id=self.session_id,
                             policy=self.policy,
                             memory=self.memory,
-                            ollama_client=self.client,
+                            llm_client=self.client,
                             config=self.config,
                         )
                         if spec is None:
@@ -567,7 +567,7 @@ class JasperBrain:
             # Evitar dejar historial en RAM inconsistente si falló sin respuesta
             if self.historial and self.historial[-1].get("role") == "user":
                 self.historial.pop()
-            err_msg = f"Fallo de inferencia local en Ollama: {exc}"
+            err_msg = f"Fallo de inferencia local en llama-server/LLM: {exc}"
             logger.error(err_msg)
             metrics.total_ms = round((time.monotonic() - started) * 1000.0, 1)
             yield self._emit(

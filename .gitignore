@@ -8,6 +8,8 @@ __pycache__/
 *.db-wal
 *.db-shm
 *.gguf
+jasper_local/bin/
+jasper_local/models/
 jasper_local/training/raw_logs.jsonl
 jasper_local/training/dataset_final.jsonl
 jasper_local/training/dataset_train.jsonl
@@ -15,6 +17,7 @@ jasper_local/training/dataset_val.jsonl
 jasper_local/training/dpo_dataset.jsonl
 jasper_local/training/vision_dataset.jsonl
 jasper_local/training/evaluation_results.json
+jasper_local/training/runtime_config.json
 jasper_local/training/Modelfile
 jasper_local/jasper_*_out*/
 .DS_Store

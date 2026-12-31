@@ -16,7 +16,7 @@ import {
 import { AuditView } from './components/AuditView.tsx';
 import { ConsoleView } from './components/ConsoleView.tsx';
 import { MemoryProactiveView } from './components/MemoryProactiveView.tsx';
-import { PythonOllamaView } from './components/PythonOllamaView.tsx';
+import { LocalEngineView } from './components/LocalEngineView.tsx';
 import { TelemetryView } from './components/TelemetryView.tsx';
 import { TrainingView } from './components/TrainingView.tsx';
 import { WorkspaceView } from './components/WorkspaceView.tsx';
@@ -30,14 +30,14 @@ import {
   stopBrowserTts,
   streamChatTurn,
 } from './lib/jasperApi.ts';
-import { DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL } from './lib/ollamaClient.ts';
+import { DEFAULT_LLM_MODEL, DEFAULT_LLM_URL } from './lib/llmClient.ts';
 import type {
   AgentStreamEvent,
   AttachedImage,
   AuditLogEntry,
   ChatMessage,
   JasperSession,
-  OllamaModelTag,
+  LLMModelTag,
   PendingConfirmation,
   ProactiveAlert,
   TelemetrySnapshot,
@@ -47,7 +47,7 @@ import type {
 
 type ActiveTab = 'console' | 'python' | 'telemetry' | 'workspace' | 'memory' | 'training' | 'audit';
 
-const OLLAMA_SETTINGS_KEY = 'jasper_ollama_local_v2';
+const LLM_SETTINGS_KEY = 'jasper_llm_local_v3';
 
 function createFreshSession(): JasperSession {
   const now = new Date().toISOString();
@@ -60,26 +60,26 @@ function createFreshSession(): JasperSession {
   };
 }
 
-function loadOllamaSettings(): { ollamaUrl: string; ollamaModel: string } {
+function loadLlmSettings(): { llmUrl: string; llmModel: string } {
   try {
-    const raw = localStorage.getItem(OLLAMA_SETTINGS_KEY);
+    const raw = localStorage.getItem(LLM_SETTINGS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       return {
-        ollamaUrl: typeof parsed.ollamaUrl === 'string' ? parsed.ollamaUrl : DEFAULT_OLLAMA_URL,
-        ollamaModel:
-          typeof parsed.ollamaModel === 'string' ? parsed.ollamaModel : DEFAULT_OLLAMA_MODEL,
+        llmUrl: typeof parsed.llmUrl === 'string' ? parsed.llmUrl : DEFAULT_LLM_URL,
+        llmModel:
+          typeof parsed.llmModel === 'string' ? parsed.llmModel : DEFAULT_LLM_MODEL,
       };
     }
   } catch {
     // Ignore storage error
   }
-  return { ollamaUrl: DEFAULT_OLLAMA_URL, ollamaModel: DEFAULT_OLLAMA_MODEL };
+  return { llmUrl: DEFAULT_LLM_URL, llmModel: DEFAULT_LLM_MODEL };
 }
 
 const VIEW_TITLES: Record<ActiveTab, string> = {
-  console: 'Consola local (FastAPI + Ollama)',
-  python: 'Proyecto Python · QLoRA',
+  console: 'Consola local (FastAPI + llama.cpp)',
+  python: 'Motor local · llama.cpp',
   telemetry: 'Telemetría local',
   workspace: 'Espacio de trabajo',
   memory: 'Memoria & Vigilancia',
@@ -93,11 +93,11 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('console');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [initialOllama] = useState(() => loadOllamaSettings());
-  const [ollamaUrl, setOllamaUrl] = useState<string>(initialOllama.ollamaUrl);
-  const [ollamaModel, setOllamaModel] = useState<string>(initialOllama.ollamaModel);
-  const [ollamaStatus, setOllamaStatus] = useState<'checking' | 'online' | 'offline'>('checking');
-  const [detectedModels, setDetectedModels] = useState<OllamaModelTag[]>([]);
+  const [initialLlm] = useState(() => loadLlmSettings());
+  const [llmUrl, setLlmUrl] = useState<string>(initialLlm.llmUrl);
+  const [llmModel, setLlmModel] = useState<string>(initialLlm.llmModel);
+  const [llmStatus, setLlmStatus] = useState<'checking' | 'online' | 'offline'>('checking');
+  const [detectedModels, setDetectedModels] = useState<LLMModelTag[]>([]);
   const [backendOnline, setBackendOnline] = useState<boolean>(false);
 
   const [sending, setSending] = useState(false);
@@ -117,11 +117,11 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(OLLAMA_SETTINGS_KEY, JSON.stringify({ ollamaUrl, ollamaModel }));
+      localStorage.setItem(LLM_SETTINGS_KEY, JSON.stringify({ llmUrl, llmModel }));
     } catch {
       // Ignore storage error
     }
-  }, [ollamaUrl, ollamaModel]);
+  }, [llmUrl, llmModel]);
 
   const loadSessionsFromBackend = useCallback(async () => {
     try {
@@ -179,18 +179,18 @@ export default function App() {
     }
   }, []);
 
-  const checkOllamaConnection = useCallback(async () => {
-    setOllamaStatus('checking');
+  const checkLlmConnection = useCallback(async () => {
+    setLlmStatus('checking');
     try {
       const health = await fetchBackendHealth();
       setBackendOnline(true);
       setDetectedModels(health.models || []);
-      setOllamaStatus(health.ollamaOnline ? 'online' : 'offline');
-      if (health.ollamaHost) setOllamaUrl(health.ollamaHost);
-      if (health.model) setOllamaModel(health.model);
+      setLlmStatus(health.llmOnline ? 'online' : 'offline');
+      if (health.llmUrl) setLlmUrl(health.llmUrl);
+      if (health.model) setLlmModel(health.model);
     } catch {
       setBackendOnline(false);
-      setOllamaStatus('offline');
+      setLlmStatus('offline');
     }
   }, []);
 
@@ -229,7 +229,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    checkOllamaConnection();
+    checkLlmConnection();
     fetchTelemetry();
     fetchAudit();
     loadAlerts();
@@ -244,7 +244,7 @@ export default function App() {
       clearInterval(interval);
       stopBrowserTts();
     };
-  }, [checkOllamaConnection, fetchTelemetry, fetchAudit, loadAlerts, loadSessionsFromBackend, loadSessionMessages]);
+  }, [checkLlmConnection, fetchTelemetry, fetchAudit, loadAlerts, loadSessionsFromBackend, loadSessionMessages]);
 
   // Subscribe to proactive alerts via WebSocket
   useEffect(() => {
@@ -373,7 +373,7 @@ export default function App() {
         prompt: payload.prompt,
         voiceMode: Boolean(payload.voiceMode),
         image: payload.image,
-        model: ollamaModel,
+        model: llmModel,
         onEvent: (ev) => {
           if (ev.type === 'token') {
             const delta = String(ev.payload.delta || '');
@@ -404,7 +404,7 @@ export default function App() {
             }));
           } else if (ev.type === 'done') {
             finalText = String(ev.payload.reply || finalText);
-            setOllamaStatus('online');
+            setLlmStatus('online');
             updateSessionById(targetSessionId, (s) => ({
               ...s,
               updatedAt: new Date().toISOString(),
@@ -421,7 +421,7 @@ export default function App() {
             }));
           } else if (ev.type === 'error') {
             const errMsg = String(ev.payload.message || 'Error en inferencia local.');
-            setOllamaStatus('offline');
+            setLlmStatus('offline');
             updateSessionById(targetSessionId, (s) => ({
               ...s,
               messages: s.messages.map((m) =>
@@ -439,7 +439,7 @@ export default function App() {
         speakMessage(assistantMsgId, finalText);
       }
     } catch (err) {
-      setOllamaStatus('offline');
+      setLlmStatus('offline');
       updateSessionById(targetSessionId, (s) => ({
         ...s,
         messages: s.messages.map((m) =>
@@ -514,7 +514,7 @@ export default function App() {
     { id: 'console', label: 'Consola', icon: Terminal },
     { id: 'memory', label: 'Memoria & Alertas', icon: Brain, badge: activeAlerts.length || undefined },
     { id: 'training', label: 'Entrenamiento QLoRA', icon: Database },
-    { id: 'python', label: 'Python · Ollama', icon: Code2 },
+    { id: 'python', label: 'Motor · llama.cpp', icon: Code2 },
     { id: 'telemetry', label: 'Telemetría', icon: Activity },
     { id: 'workspace', label: 'Espacio de trabajo', icon: FolderCode },
     { id: 'audit', label: 'Registro de acciones', icon: ShieldCheck },
@@ -623,19 +623,19 @@ export default function App() {
           </span>
         </div>
         <div className="flex items-center justify-between text-[11px] text-[#8B98A5]">
-          <span>Ollama</span>
+          <span>llama-server</span>
           <span
             className={`font-mono truncate max-w-[130px] ${
-              ollamaStatus === 'online'
+              llmStatus === 'online'
                 ? 'text-[#16A34A]'
-                : ollamaStatus === 'checking'
+                : llmStatus === 'checking'
                   ? 'text-[#94A3B8]'
                   : 'text-[#F59E0B]'
             }`}
           >
-            {ollamaStatus === 'online'
-              ? ollamaModel
-              : ollamaStatus === 'checking'
+            {llmStatus === 'online'
+              ? llmModel
+              : llmStatus === 'checking'
                 ? 'verificando'
                 : 'desconectado'}
           </span>
@@ -745,10 +745,10 @@ export default function App() {
               sending={sending}
               confirmingToken={confirmingToken}
               autoSpeak={autoSpeak}
-              ollamaModel={ollamaModel}
-              ollamaUrl={ollamaUrl}
-              ollamaStatus={ollamaStatus}
-              onRetryOllama={checkOllamaConnection}
+              llmModel={llmModel}
+              llmUrl={llmUrl}
+              llmStatus={llmStatus}
+              onRetryLlm={checkLlmConnection}
               onOpenPythonSetup={() => setActiveTab('python')}
               onToggleAutoSpeak={() => setAutoSpeak((v) => !v)}
               onSendMessage={handleSendMessage}
@@ -764,18 +764,18 @@ export default function App() {
           {activeTab === 'training' && <TrainingView />}
 
           {activeTab === 'python' && (
-            <PythonOllamaView
-              ollamaUrl={ollamaUrl}
-              ollamaModel={ollamaModel}
-              ollamaStatus={ollamaStatus}
+            <LocalEngineView
+              llmUrl={llmUrl}
+              llmModel={llmModel}
+              llmStatus={llmStatus}
               detectedModels={detectedModels}
-              onChangeOllamaUrl={setOllamaUrl}
-              onChangeOllamaModel={setOllamaModel}
-              onOllamaProbed={(models) => {
+              onChangeLlmUrl={setLlmUrl}
+              onChangeLlmModel={setLlmModel}
+              onLlmProbed={(models) => {
                 setDetectedModels(models);
-                setOllamaStatus('online');
+                setLlmStatus('online');
               }}
-              onOllamaOffline={() => setOllamaStatus('offline')}
+              onLlmOffline={() => setLlmStatus('offline')}
               onGoToConsole={() => setActiveTab('console')}
             />
           )}

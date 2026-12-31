@@ -107,7 +107,7 @@ export function MemoryProactiveView() {
               Memoria semántica y vigilancia proactiva
             </h1>
             <p className="mt-1 text-xs text-[#8B98A5]">
-              Hechos persistentes (SQLite FTS5 + embeddings Ollama), recordatorios y alertas emitidas por el daemon.
+              Hechos persistentes (SQLite FTS5 + embeddings locales opcionales), recordatorios y alertas emitidas por el daemon.
             </p>
           </div>
           <button

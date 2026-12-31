@@ -7,6 +7,7 @@ import sys
 from config import CONFIG
 from core.brain import JasperBrain
 from core.events import AgentEvent, EventBus
+from core.llama_runtime import LlamaServerManager
 from core.logging_utils import setup_logging
 from core.memory import JasperMemory
 from core.policy import ConfirmationRequest, PolicyEngine
@@ -18,7 +19,7 @@ from tools.mcp_client import MCPClientManager
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="J.A.S.P.E.R. v2 — Agente autónomo multimodal local"
+        description="J.A.S.P.E.R. v2 — Agente autónomo multimodal local (llama.cpp)"
     )
     parser.add_argument(
         "--modo",
@@ -29,7 +30,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--modelo",
         default=CONFIG.model,
-        help="Modelo de Ollama (ej. qwen3-vl:8b o jasper-qwen3-vl).",
+        help="Alias del modelo local en llama-server (ej. jasper-qwen3-vl).",
     )
     parser.add_argument(
         "--sesion",
@@ -73,6 +74,7 @@ def _run_interactive(args: argparse.Namespace) -> int:
     registry = build_default_registry(CONFIG.workspace_dir)
     mcp_manager = MCPClientManager(CONFIG.mcp_config_path)
     mcp_count = mcp_manager.load_and_register(registry)
+    runtime_mgr = LlamaServerManager(CONFIG)
 
     brain = JasperBrain(
         memory=memory,
@@ -94,7 +96,17 @@ def _run_interactive(args: argparse.Namespace) -> int:
 
     event_bus.subscribe(_on_proactive)
 
-    if not brain.verificar_ollama():
+    ok_rt, rt_msg = runtime_mgr.ensure_started()
+    if not ok_rt:
+        print(f"J.A.S.P.E.R.: {rt_msg}")
+        runtime_mgr.stop()
+        memory.cerrar()
+        mcp_manager.shutdown()
+        return 1
+    print(f"Motor local: {rt_msg}")
+
+    if not brain.verificar_llm():
+        runtime_mgr.stop()
         memory.cerrar()
         mcp_manager.shutdown()
         return 1
@@ -105,7 +117,7 @@ def _run_interactive(args: argparse.Namespace) -> int:
     daemon.start()
     think_activo = CONFIG.think_by_default
     print(
-        f"En línea. Motor: {args.modelo} | Modo: {modo_actual} | Sesión: {args.sesion} | "
+        f"En línea. Modelo: {args.modelo} | Modo: {modo_actual} | Sesión: {args.sesion} | "
         f"Tools: {len(registry.names())} ({CONFIG.tool_selection_mode}, MCP: {mcp_count}) | "
         f"Think: {'on' if think_activo else 'off'}\n"
         "Comandos: /voz, /handsfree, /texto, /profundo, /estado, /memoria, /recordatorios, /tools, /limpiar, salir\n"
@@ -262,6 +274,7 @@ def _run_interactive(args: argparse.Namespace) -> int:
         daemon.stop()
         if voice is not None:
             voice.cerrar()
+        runtime_mgr.stop()
         mcp_manager.shutdown()
         memory.cerrar()
         print("J.A.S.P.E.R.: Suspendiendo procesos. Intenta no romper nada mientras estoy fuera.")

@@ -3,12 +3,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core.ollama_client import OllamaResponse
+from core.llm_client import LLMResponse
 from tools import build_default_registry
 from training.dataset_builder import MULETILLAS_PROHIBIDAS, construir_dataset
-from training.evaluate_ollama import evaluate_models, load_cases, score_case
+from training.evaluate_model import evaluate_models, load_cases, score_case
 from training.pii_redactor import redact_text
-from training.prompt_format import format_qwen3_chatml, get_canonical_tools, render_modelfile
+from training.prompt_format import format_qwen3_chatml, get_canonical_tools, render_runtime_config
 
 TRAINING_DIR = Path(__file__).resolve().parents[1] / "training"
 
@@ -28,7 +28,7 @@ class TrainingPipelineTests(unittest.TestCase):
         self.assertNotIn("Arturo", cleaned)
         self.assertIn("<USER>", cleaned)
 
-    def test_prompt_format_and_modelfile_alignment(self) -> None:
+    def test_prompt_format_and_runtime_config_alignment(self) -> None:
         tools = get_canonical_tools()
         msgs = [
             {"role": "system", "content": "SYS"},
@@ -43,10 +43,11 @@ class TrainingPipelineTests(unittest.TestCase):
         self.assertIn("<tool_response>", txt)
         self.assertIn('"name": "estado_sistema", "result": "CPU 10%"', txt)
 
-        mf = render_modelfile()
-        self.assertIn("FROM ./jasper-qwen3-vl-q4_k_m.gguf", mf)
-        self.assertIn("tool_response", mf)
-        self.assertIn("J.A.S.P.E.R.", mf)
+        rc = render_runtime_config()
+        self.assertEqual(rc["engine"], "llama.cpp")
+        self.assertEqual(rc["alias"], "jasper-qwen3-vl")
+        self.assertEqual(rc["model_file"], "./jasper-qwen3-vl-q4_k_m.gguf")
+        self.assertTrue(rc["jinja"])
 
     def test_seed_datasets_and_eval_cases_are_valid(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -153,25 +154,23 @@ class TrainingPipelineTests(unittest.TestCase):
             for filler in MULETILLAS_PROHIBIDAS:
                 self.assertNotIn(filler, chosen)
 
-    def test_render_modelfile_includes_mmproj(self) -> None:
-        mf = render_modelfile(
+    def test_render_runtime_config_includes_mmproj(self) -> None:
+        rc = render_runtime_config(
             gguf_filename="./model.gguf",
             mmproj_filename="./mmproj.gguf",
         )
-        self.assertIn("FROM ./model.gguf\nFROM ./mmproj.gguf", mf)
+        self.assertEqual(rc["model_file"], "./model.gguf")
+        self.assertEqual(rc["mmproj_file"], "./mmproj.gguf")
 
-    def test_evaluate_models_order_unload_and_error_isolation(self) -> None:
+    def test_evaluate_models_order_and_error_isolation(self) -> None:
         events: list[str] = []
 
         class _FakeEvalClient:
-            def chat(self, *, model: str, messages, tools=None, options=None, keep_alive="15m", think=None):
+            def chat(self, *, model: str, messages, tools=None, options=None, think=None):
                 events.append(f"chat:{model}:{messages[-1]['content']}:think={think}")
                 if model == "m1" and messages[-1]["content"] == "p2":
                     raise RuntimeError("timed out")
-                return OllamaResponse(content="Sistemas nominales.", eval_count=3)
-
-            def unload_model(self, model_name: str) -> None:
-                events.append(f"unload:{model_name}")
+                return LLMResponse(content="Sistemas nominales.", eval_count=3)
 
         cases = [
             {"id": "c1", "prompt": "p1", "rubric": "r1"},
@@ -191,7 +190,6 @@ class TrainingPipelineTests(unittest.TestCase):
                 [
                     "chat:m1:p1:think=False",
                     "chat:m1:p2:think=False",
-                    "unload:m1",
                     "chat:m2:p1:think=False",
                     "chat:m2:p2:think=False",
                 ],
@@ -228,15 +226,15 @@ class TrainingPipelineTests(unittest.TestCase):
         tool_counts: list[int] = []
 
         class _WarmEvalClient:
-            def warmup_model(self, model_name: str, keep_alive: str = "15m") -> bool:
+            def warmup_model(self, model_name: str) -> bool:
                 events.append(f"warmup:{model_name}")
                 return True
 
-            def chat(self, *, model: str, messages, tools=None, options=None, keep_alive="15m", think=None):
+            def chat(self, *, model: str, messages, tools=None, options=None, think=None):
                 events.append(f"chat:{model}")
                 if tools is not None:
                     tool_counts.append(len(tools))
-                return OllamaResponse(
+                return LLMResponse(
                     content="Nominal.",
                     tool_calls=[{"function": {"name": "diagnostico_red", "arguments": {}}}] if tools else [],
                     eval_count=2,

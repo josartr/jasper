@@ -117,7 +117,7 @@ class ToolsTests(unittest.TestCase):
         self.assertIn("accion_gui", _names(vis_tools))
 
         # mode='all' devuelve todas y compact=True es estrictamente más pequeño
-        full_schemas = self.registry.to_ollama_tools(compact=False)
+        full_schemas = self.registry.to_llm_tools(compact=False)
         all_compact = self.registry.select_tools_for_query("cualquier cosa", mode="all", compact=True)
         self.assertEqual(len(all_compact), len(full_schemas))
         self.assertLess(
@@ -203,7 +203,7 @@ class ToolsTests(unittest.TestCase):
         data = json.loads(raw)
         self.assertIn("hostname", data)
         self.assertIsInstance(data["local_ips"], list)
-        self.assertIn("reachable", data["ollama"])
+        self.assertIn("reachable", data["llm_server"])
         self.assertIsInstance(data["listening_ports"], list)
         self.assertTrue(data["dns_check"]["resolved"])
         self.assertEqual(data["dns_check"]["host"], "localhost")

@@ -1,5 +1,5 @@
 """
-Evaluación comparativa automática v3 para modelos Ollama de J.A.S.P.E.R.
+Evaluación comparativa automática v3 para el motor local llama.cpp (`llama-server`) de J.A.S.P.E.R.
 
 Mide objetivamente:
   - Tool-calling accuracy (función esperada + argumentos requeridos / required_args_any)
@@ -26,7 +26,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from config import CONFIG, SYSTEM_PROMPT, build_system_prompt
-from core.ollama_client import OllamaClient
+from core.llm_client import LLMClient
 from tools import build_default_registry
 from training.dataset_builder import MULETILLAS_PROHIBIDAS
 
@@ -61,11 +61,9 @@ def score_case(
     low = (content or "").lower()
     checks: dict[str, bool] = {}
 
-    # 1. Cero muletillas prohibidas (aplica a todos los casos)
     has_filler = any(m in low for m in MULETILLAS_PROHIBIDAS)
     checks["no_filler"] = not has_filler
 
-    # 2. Validación de tool_call esperada
     if case.get("expected_tool"):
         expected = case["expected_tool"]
         matched = next(
@@ -81,17 +79,14 @@ def score_case(
         if req_any:
             checks["required_args_any"] = any(k in args for k in req_any)
 
-    # 3. Palabras clave requeridas (cualquiera)
     must_any = case.get("must_contain_any") or []
     if must_any:
         checks["must_contain_any"] = any(k.lower() in low for k in must_any)
 
-    # 4. Frases prohibidas
     forbidden = case.get("forbidden_phrases") or []
     if forbidden:
         checks["no_forbidden"] = not any(f.lower() in low for f in forbidden)
 
-    # 5. Límite de longitud (modo voz)
     max_chars = case.get("max_chars")
     if max_chars:
         checks["within_max_chars"] = 0 < len(content.strip()) <= int(max_chars)
@@ -104,7 +99,8 @@ def evaluate_models(
     cases: list[dict[str, Any]],
     model_names: list[str],
     output_path: Path,
-    client: OllamaClient | None = None,
+    client: LLMClient | None = None,
+    llm_url: str | None = None,
     timeout_sec: float = 300.0,
     num_ctx: int = 4096,
     num_predict: int = 256,
@@ -113,7 +109,11 @@ def evaluate_models(
     tool_selection: str = "smart",
     include_runtime_context: bool = True,
 ) -> dict[str, Any]:
-    cli = client or OllamaClient(host=CONFIG.ollama_host, timeout_sec=timeout_sec, max_retries=0)
+    cli = client or LLMClient(
+        base_url=llm_url or CONFIG.llm_url,
+        timeout_sec=timeout_sec,
+        max_retries=0,
+    )
     eff_tool_mode = (tool_selection or "smart").strip().lower()
     if eff_tool_mode not in {"smart", "all"}:
         eff_tool_mode = "smart"
@@ -126,7 +126,7 @@ def evaluate_models(
 
     with tempfile.TemporaryDirectory() as tmp:
         registry = build_default_registry(Path(tmp))
-        all_tools_compact = registry.select_tools_for_query("", mode="all", compact=False)
+        all_tools = registry.select_tools_for_query("", mode="all", compact=False)
         case_tools_map = {
             case["id"]: (
                 registry.select_tools_for_query(
@@ -135,7 +135,7 @@ def evaluate_models(
                     compact=(eff_tool_mode == "smart"),
                 )
                 if eff_tool_mode == "smart"
-                else all_tools_compact
+                else all_tools
             )
             for case in cases
             if case.get("expected_tool")
@@ -168,14 +168,13 @@ def evaluate_models(
     latencies: dict[str, list[float]] = {m: [] for m in model_names}
     tps_list: dict[str, list[float]] = {m: [] for m in model_names}
 
-    # Iterar primero por modelo evita intercambiar modelos 8B en RAM en cada caso.
     for model_idx, model_name in enumerate(model_names):
         print(f"\nEvaluando modelo [{model_idx + 1}/{len(model_names)}]: {model_name} (ctx={num_ctx}, think={think})")
 
         warmup_fn = getattr(cli, "warmup_model", None)
         if warmup and callable(warmup_fn):
             try:
-                ok_warm = bool(warmup_fn(model_name, keep_alive=CONFIG.keep_alive))
+                ok_warm = bool(warmup_fn(model_name))
                 print(f"  [{model_name}] Warm-up previo: {'OK' if ok_warm else 'omitido'}", flush=True)
             except Exception as exc:
                 print(f"  [{model_name}] Warm-up omitido ({exc})", flush=True)
@@ -201,7 +200,6 @@ def evaluate_models(
                         "num_predict": num_predict,
                         "temperature": 0.0,
                     },
-                    keep_alive=CONFIG.keep_alive,
                     think=think,
                 )
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
@@ -263,10 +261,6 @@ def evaluate_models(
                     flush=True,
                 )
 
-        if len(model_names) > 1 and model_idx < len(model_names) - 1:
-            if hasattr(cli, "unload_model"):
-                cli.unload_model(model_name)
-
     for m in model_names:
         summary[m]["pass_rate"] = round(summary[m]["passed"] / max(1, summary[m]["total"]), 4)
         summary[m]["tool_accuracy"] = (
@@ -298,7 +292,7 @@ def evaluate_models(
 
 
 def _print_summary(report: dict[str, Any]) -> None:
-    print("\nResumen comparativo J.A.S.P.E.R. Evaluation v3")
+    print("\nResumen comparativo J.A.S.P.E.R. Evaluation v3 (llama.cpp)")
     print("-" * 86)
     print(f"{'Modelo':26s} {'Pass':>10s} {'Tools':>8s} {'Mulet.':>7s} {'Err':>5s} {'ms':>8s} {'tok/s':>8s}")
     print("-" * 86)
@@ -317,9 +311,10 @@ def _print_summary(report: dict[str, Any]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Evalúa y compara modelos Ollama de J.A.S.P.E.R.")
+    parser = argparse.ArgumentParser(description="Evalúa modelos locales de J.A.S.P.E.R. sobre llama-server.")
     parser.add_argument("--model", default=CONFIG.model)
     parser.add_argument("--compare-model", default=None)
+    parser.add_argument("--llm-url", default=CONFIG.llm_url)
     parser.add_argument("--cases", type=Path, default=DEFAULT_CASES)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--timeout", type=float, default=300.0, help="Timeout por caso en segundos.")
@@ -328,7 +323,7 @@ def main() -> None:
     parser.add_argument("--think", dest="think", action="store_true", help="Activa razonamiento <think> en Qwen3.")
     parser.add_argument("--no-think", dest="think", action="store_false", help="Desactiva <think> (por defecto, más rápido).")
     parser.set_defaults(think=False)
-    parser.add_argument("--warmup", dest="warmup", action="store_true", help="Precarga el modelo antes del caso #1 (defecto).")
+    parser.add_argument("--warmup", dest="warmup", action="store_true", help="Espera warm-up del servidor antes del caso #1.")
     parser.add_argument("--no-warmup", dest="warmup", action="store_false", help="Omite warm-up previo.")
     parser.set_defaults(warmup=True)
     parser.add_argument("--tool-selection", choices=["smart", "all"], default="smart")
@@ -342,6 +337,7 @@ def main() -> None:
         load_cases(args.cases),
         models,
         args.output,
+        llm_url=args.llm_url,
         timeout_sec=args.timeout,
         num_ctx=args.num_ctx,
         num_predict=args.num_predict,

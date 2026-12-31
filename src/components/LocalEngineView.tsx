@@ -10,10 +10,10 @@ import {
   PlugZap,
 } from 'lucide-react';
 import {
-  DEFAULT_OLLAMA_URL,
-  type OllamaModelTag,
-  probeLocalOllama,
-} from '../lib/ollamaClient.ts';
+  DEFAULT_LLM_URL,
+  type LLMModelTag,
+  probeLocalLLM,
+} from '../lib/llmClient.ts';
 
 interface ProjectFileMeta {
   path: string;
@@ -22,56 +22,54 @@ interface ProjectFileMeta {
   lineCount: number;
 }
 
-interface PythonOllamaViewProps {
-  ollamaUrl: string;
-  ollamaModel: string;
-  ollamaStatus: 'checking' | 'online' | 'offline';
-  detectedModels: OllamaModelTag[];
-  onChangeOllamaUrl: (url: string) => void;
-  onChangeOllamaModel: (model: string) => void;
-  onOllamaProbed: (models: OllamaModelTag[]) => void;
-  onOllamaOffline: () => void;
+interface LocalEngineViewProps {
+  llmUrl: string;
+  llmModel: string;
+  llmStatus: 'checking' | 'online' | 'offline';
+  detectedModels: LLMModelTag[];
+  onChangeLlmUrl: (url: string) => void;
+  onChangeLlmModel: (model: string) => void;
+  onLlmProbed: (models: LLMModelTag[]) => void;
+  onLlmOffline: () => void;
   onGoToConsole: () => void;
 }
 
-const POWERSHELL_SETUP = `ollama pull qwen3-vl:8b
-Expand-Archive -Path jasper_local.zip -DestinationPath .
+const POWERSHELL_SETUP = `Expand-Archive -Path jasper_local.zip -DestinationPath .
 cd jasper_local
 python -m venv .venv
 .\\.venv\\Scripts\\Activate.ps1
 pip install -r requirements.txt
 Copy-Item .env.example .env
-# Modo CLI / voz hands-free:
-python main.py --modo texto
-# Modo Consola Web HUD unificada (FastAPI + WebSocket):
-python main.py --modo web`;
+# Descarga llama-server oficial (sin compilar C++ ni Ollama):
+python setup_runtime.py --backend cpu
+# Copia tu modelo .gguf (y mmproj-*.gguf) a jasper_local\\models\\ y verifica:
+python setup_runtime.py --check
+# Arranca J.A.S.P.E.R. (inicia llama-server automáticamente):
+python main.py --modo texto`;
 
-const QLORA_STEPS = `# 1. Compilar dataset SFT (train/val estratificado) + DPO:
+const QLORA_STEPS = `# 1. Compilar dataset SFT v2 (527 ejemplos) + DPO (100 pares):
 python training/dataset_builder.py
 
-# 2. En Google Colab (GPU T4 / L4): abre training/jasper_qlora_colab.ipynb
-#    o ejecuta:
-python training/train_qlora.py --mode sft --dataset dataset_train.jsonl --val-dataset dataset_val.jsonl --export-gguf
+# 2. En Google Colab (GPU T4 / L4 / A100): abre training/jasper_qlora_colab.ipynb
+#    Ajusta MODEL_SIZE="8b" (o "4b") y ejecuta SFT -> DPO (rsLoRA) -> GGUF + mmproj.
 
-# 3. En Windows: importar GGUF q4_k_m + Modelfile generado automáticamente:
-cd jasper_local\\training
-ollama create jasper-qwen3-vl -f Modelfile
+# 3. Descarga los .gguf desde Drive a jasper_local\\models\\ y verifica:
+python setup_runtime.py --check
 
-# 4. Evaluar automáticamente base vs ajustado:
-cd ..
-python training/evaluate_ollama.py --model qwen3-vl:8b --compare-model jasper-qwen3-vl`;
+# 4. Evalúa el modelo único sobre los 30 casos regresivos (sin Ollama):
+python training/evaluate_model.py --model jasper-qwen3-vl`;
 
-export function PythonOllamaView({
-  ollamaUrl,
-  ollamaModel,
-  ollamaStatus,
+export function LocalEngineView({
+  llmUrl,
+  llmModel,
+  llmStatus,
   detectedModels,
-  onChangeOllamaUrl,
-  onChangeOllamaModel,
-  onOllamaProbed,
-  onOllamaOffline,
+  onChangeLlmUrl,
+  onChangeLlmModel,
+  onLlmProbed,
+  onLlmOffline,
   onGoToConsole,
-}: PythonOllamaViewProps) {
+}: LocalEngineViewProps) {
   const [files, setFiles] = useState<ProjectFileMeta[]>([]);
   const [selectedPath, setSelectedPath] = useState<string>('main.py');
   const [fileContent, setFileContent] = useState<string>('');
@@ -136,21 +134,20 @@ export function PythonOllamaView({
     URL.revokeObjectURL(url);
   };
 
-  const handleProbeOllama = async () => {
+  const handleProbeLLM = async () => {
     setProbing(true);
     setProbeError(null);
     try {
-      const models = await probeLocalOllama(ollamaUrl);
-      onOllamaProbed(models);
+      const models = await probeLocalLLM(llmUrl);
+      onLlmProbed(models);
       const preferred =
         models.find((m) => m.name.includes('jasper-qwen3-vl')) ||
-        models.find((m) => m.name.includes('qwen3-vl:8b')) ||
         models[0];
       if (preferred) {
-        onChangeOllamaModel(preferred.name);
+        onChangeLlmModel(preferred.name);
       }
     } catch (err) {
-      onOllamaOffline();
+      onLlmOffline();
       setProbeError((err as Error).message);
     } finally {
       setProbing(false);
@@ -162,14 +159,13 @@ export function PythonOllamaView({
   return (
     <div className="h-full overflow-y-auto px-6 py-6">
       <div className="max-w-6xl mx-auto space-y-8">
-        {/* Header */}
         <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-[#1E293B]">
           <div>
             <h1 className="font-display text-xl font-semibold text-[#F8FAFC]">
-              Proyecto modular jasper_local · Windows, Ollama y QLoRA
+              Motor local jasper_local · llama.cpp nativo (sin Ollama)
             </h1>
             <p className="mt-1 text-xs text-[#8B98A5] font-mono tabular-nums">
-              {files.length} archivos · {totalLines} líneas · qwen3-vl:8b · SQLite · faster-whisper · Piper/pyttsx3 · Unsloth QLoRA
+              {files.length} archivos · {totalLines} líneas · llama-server · SQLite FTS5 · faster-whisper · Piper/pyttsx3 · Unsloth rsLoRA
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -184,9 +180,7 @@ export function PythonOllamaView({
           </div>
         </div>
 
-        {/* Modular Project File Explorer & Code Viewer */}
         <section className="rounded-lg border border-[#1E293B] bg-[#0E131B] overflow-hidden grid grid-cols-1 lg:grid-cols-12">
-          {/* File tree */}
           <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-[#1E293B] flex flex-col max-h-[540px]">
             <div className="px-4 py-3 border-b border-[#1E293B] bg-[#111720] flex items-center justify-between text-xs">
               <span className="font-display font-semibold text-[#F1F5F9]">jasper_local/</span>
@@ -219,7 +213,6 @@ export function PythonOllamaView({
             </div>
           </div>
 
-          {/* Code Viewer */}
           <div className="lg:col-span-8 flex flex-col bg-[#090D12] max-h-[540px]">
             <div className="px-4 py-2.5 border-b border-[#1E293B] bg-[#111720] flex flex-wrap items-center justify-between gap-2">
               <span className="font-mono text-xs text-[#F1F5F9] truncate">
@@ -261,12 +254,11 @@ export function PythonOllamaView({
           </div>
         </section>
 
-        {/* Windows PowerShell + QLoRA Execution Runbooks */}
         <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           <div className="rounded-lg border border-[#1E293B] bg-[#111720] overflow-hidden flex flex-col">
             <div className="px-4 py-3 border-b border-[#1E293B] flex items-center justify-between">
               <h2 className="font-display text-sm font-semibold text-[#F8FAFC]">
-                Arranque en Windows (PowerShell)
+                Arranque en Windows (PowerShell · llama.cpp)
               </h2>
               <button
                 type="button"
@@ -289,7 +281,7 @@ export function PythonOllamaView({
           <div className="rounded-lg border border-[#1E293B] bg-[#111720] overflow-hidden flex flex-col">
             <div className="px-4 py-3 border-b border-[#1E293B] flex items-center justify-between">
               <h2 className="font-display text-sm font-semibold text-[#F8FAFC]">
-                Entrenamiento QLoRA (Colab T4) e importación a Ollama
+                Entrenamiento QLoRA v2 (Colab) y activación GGUF
               </h2>
               <button
                 type="button"
@@ -310,22 +302,21 @@ export function PythonOllamaView({
           </div>
         </section>
 
-        {/* Local Ollama Connection Card */}
         <section className="rounded-lg border border-[#1E293B] bg-[#111720] p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#1A2230]">
             <div>
               <h2 className="font-display text-sm font-semibold text-[#F8FAFC]">
-                Conexión directa con tu Ollama local ($0)
+                Estado del servidor local llama-server ($0)
               </h2>
               <p className="text-xs text-[#8B98A5] mt-0.5">
-                Enlaza la pestaña Consola de esta interfaz web a <span className="font-mono">qwen3-vl:8b</span> o a tu modelo ajustado <span className="font-mono">jasper-qwen3-vl</span>.
+                J.A.S.P.E.R. inicia <span className="font-mono">llama-server</span> automáticamente cargando tu <span className="font-mono">.gguf</span> y <span className="font-mono">mmproj</span> desde <span className="font-mono">jasper_local/models/</span>.
               </p>
             </div>
             <div className="text-xs font-mono">
-              {ollamaStatus === 'online' ? (
-                <span className="text-[#16A34A]">Conectado · {ollamaModel}</span>
-              ) : ollamaStatus === 'checking' ? (
-                <span className="text-[#94A3B8]">Verificando localhost:11434...</span>
+              {llmStatus === 'online' ? (
+                <span className="text-[#16A34A]">Conectado · {llmModel}</span>
+              ) : llmStatus === 'checking' ? (
+                <span className="text-[#94A3B8]">Verificando {DEFAULT_LLM_URL}...</span>
               ) : (
                 <span className="text-[#F59E0B]">Sin conexión local</span>
               )}
@@ -334,12 +325,12 @@ export function PythonOllamaView({
 
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
             <div className="md:col-span-5 space-y-1.5">
-              <label className="block text-xs text-[#94A3B8]">Endpoint local</label>
+              <label className="block text-xs text-[#94A3B8]">Endpoint OpenAI-compatible local</label>
               <input
                 type="text"
-                value={ollamaUrl}
-                onChange={(e) => onChangeOllamaUrl(e.target.value)}
-                placeholder={DEFAULT_OLLAMA_URL}
+                value={llmUrl}
+                onChange={(e) => onChangeLlmUrl(e.target.value)}
+                placeholder={DEFAULT_LLM_URL}
                 className="w-full px-3 py-2 rounded-md border border-[#1E293B] bg-[#0B0F14] font-mono text-xs text-[#F1F5F9] focus:outline-none focus:border-[#38BDF8]"
               />
             </div>
@@ -348,22 +339,22 @@ export function PythonOllamaView({
               <label className="block text-xs text-[#94A3B8]">Modelo activo</label>
               {detectedModels.length > 0 ? (
                 <select
-                  value={ollamaModel}
-                  onChange={(e) => onChangeOllamaModel(e.target.value)}
+                  value={llmModel}
+                  onChange={(e) => onChangeLlmModel(e.target.value)}
                   className="w-full px-3 py-2 rounded-md border border-[#1E293B] bg-[#0B0F14] font-mono text-xs text-[#F1F5F9] focus:outline-none focus:border-[#38BDF8]"
                 >
                   {detectedModels.map((m) => (
                     <option key={m.name} value={m.name}>
-                      {m.name} ({m.sizeGb} GB)
+                      {m.name} {m.sizeGb > 0 ? `(${m.sizeGb} GB)` : ''}
                     </option>
                   ))}
                 </select>
               ) : (
                 <input
                   type="text"
-                  value={ollamaModel}
-                  onChange={(e) => onChangeOllamaModel(e.target.value)}
-                  placeholder="qwen3-vl:8b"
+                  value={llmModel}
+                  onChange={(e) => onChangeLlmModel(e.target.value)}
+                  placeholder="jasper-qwen3-vl"
                   className="w-full px-3 py-2 rounded-md border border-[#1E293B] bg-[#0B0F14] font-mono text-xs text-[#F1F5F9] focus:outline-none focus:border-[#38BDF8]"
                 />
               )}
@@ -372,7 +363,7 @@ export function PythonOllamaView({
             <div className="md:col-span-3">
               <button
                 type="button"
-                onClick={handleProbeOllama}
+                onClick={handleProbeLLM}
                 disabled={probing}
                 className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md border border-[#334155] bg-[#161E29] hover:bg-[#1E293B] text-xs font-medium text-[#E2E8F0] transition-colors whitespace-nowrap cursor-pointer"
               >
@@ -386,18 +377,18 @@ export function PythonOllamaView({
             </div>
           </div>
 
-          {ollamaStatus === 'online' && (
+          {llmStatus === 'online' && (
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs text-[#16A34A]">
               <div className="flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>Ollama local operativo ({detectedModels.length} modelo(s) disponibles).</span>
+                <span>llama-server operativo ({detectedModels.length} modelo(s) disponibles).</span>
               </div>
               <button
                 type="button"
                 onClick={onGoToConsole}
                 className="text-xs font-medium text-[#38BDF8] hover:underline whitespace-nowrap cursor-pointer"
               >
-                Abrir Consola con {ollamaModel}
+                Abrir Consola con {llmModel}
               </button>
             </div>
           )}

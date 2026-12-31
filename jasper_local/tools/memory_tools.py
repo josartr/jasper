@@ -20,10 +20,10 @@ def register_memory_tools(registry: Any) -> None:
         clave = str(args.get("clave") or "").strip()
 
         embedding = None
-        if ctx.ollama_client is not None and ctx.config is not None:
+        if ctx.llm_client is not None and ctx.config is not None:
             emb_model = getattr(ctx.config, "embedding_model", "")
             if emb_model:
-                embedding = ctx.ollama_client.embed(f"{categoria} {clave}: {contenido}", model=emb_model)
+                embedding = ctx.llm_client.embed(f"{categoria} {clave}: {contenido}", model=emb_model)
 
         fact = ctx.memory.guardar_hecho(
             content=contenido,
@@ -53,10 +53,10 @@ def register_memory_tools(registry: Any) -> None:
             return json.dumps({"resultados": facts}, ensure_ascii=False)
 
         q_emb = None
-        if ctx.ollama_client is not None and ctx.config is not None:
+        if ctx.llm_client is not None and ctx.config is not None:
             emb_model = getattr(ctx.config, "embedding_model", "")
             if emb_model:
-                q_emb = ctx.ollama_client.embed(consulta, model=emb_model)
+                q_emb = ctx.llm_client.embed(consulta, model=emb_model)
 
         facts = ctx.memory.buscar_hechos(consulta, query_embedding=q_emb, limite=limite)
         return json.dumps({"consulta": consulta, "resultados": facts}, ensure_ascii=False)
