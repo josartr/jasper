@@ -14,7 +14,9 @@ Uso en Google Colab (GPU T4/L4):
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
+import inspect
 import json
 import sys
 from datetime import datetime, timezone
@@ -30,6 +32,46 @@ from training.prompt_format import format_qwen3_chatml, get_canonical_tools, ren
 
 DEFAULT_BASE_MODEL = "unsloth/Qwen3-VL-8B-Instruct-unsloth-bnb-4bit"
 VALID_ROLES = {"system", "user", "assistant", "tool"}
+
+_KWARG_ALIASES: dict[str, tuple[str, ...]] = {
+    "max_seq_length": ("max_length",),
+    "max_length": ("max_seq_length",),
+    "eval_strategy": ("evaluation_strategy",),
+    "evaluation_strategy": ("eval_strategy",),
+    "processing_class": ("tokenizer",),
+    "tokenizer": ("processing_class",),
+}
+
+
+def _build_compatible_kwargs(cls: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Adapta nombres de argumentos entre distintas versiones de TRL/Transformers."""
+    if dataclasses.is_dataclass(cls):
+        accepted = {f.name for f in dataclasses.fields(cls)}
+        accepts_var_kw = False
+    else:
+        sig = inspect.signature(cls.__init__ if inspect.isclass(cls) else cls)
+        accepted = {
+            name
+            for name, param in sig.parameters.items()
+            if name != "self"
+            and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+        accepts_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+        )
+
+    adapted: dict[str, Any] = {}
+    for key, value in kwargs.items():
+        if key in accepted:
+            adapted[key] = value
+            continue
+        aliases = _KWARG_ALIASES.get(key, ())
+        matched_alias = next((alias for alias in aliases if alias in accepted), None)
+        if matched_alias is not None:
+            adapted[matched_alias] = value
+        elif accepts_var_kw:
+            adapted[key] = value
+    return adapted
 
 
 def cargar_ejemplos_jsonl(ruta: Path) -> list[dict[str, Any]]:
@@ -75,18 +117,21 @@ def _load_model(
         load_in_4bit=True,
         use_gradient_checkpointing="unsloth",
     )
-    model = FastVisionModel.get_peft_model(
-        model,
-        finetune_vision_layers=finetune_vision,
-        finetune_language_layers=True,
-        finetune_attention_modules=True,
-        finetune_mlp_modules=True,
-        r=lora_r,
-        lora_alpha=lora_alpha,
-        lora_dropout=lora_dropout,
-        bias="none",
-        random_state=42,
-    )
+    if not getattr(model, "peft_config", None):
+        model = FastVisionModel.get_peft_model(
+            model,
+            finetune_vision_layers=finetune_vision,
+            finetune_language_layers=True,
+            finetune_attention_modules=True,
+            finetune_mlp_modules=True,
+            r=lora_r,
+            lora_alpha=lora_alpha,
+            lora_dropout=lora_dropout,
+            bias="none",
+            random_state=42,
+        )
+    if hasattr(FastVisionModel, "for_training"):
+        FastVisionModel.for_training(model)
     return model, tokenizer
 
 
@@ -165,42 +210,53 @@ def _run_sft(args: argparse.Namespace, torch_mod: Any) -> None:
         lora_dropout=args.lora_dropout,
         finetune_vision=args.finetune_vision,
     )
+    text_tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
 
     bf16_ok = torch_mod.cuda.is_bf16_supported()
     has_val = val_ds is not None
     sft_cfg = SFTConfig(
-        output_dir=str(args.output_dir),
-        dataset_text_field="text",
-        max_seq_length=args.max_seq_len,
-        per_device_train_batch_size=args.batch_size,
-        per_device_eval_batch_size=args.batch_size,
-        gradient_accumulation_steps=args.grad_accum,
-        warmup_ratio=0.08,
-        num_train_epochs=args.epochs,
-        learning_rate=args.lr,
-        fp16=not bf16_ok,
-        bf16=bf16_ok,
-        logging_steps=1,
-        optim="adamw_8bit",
-        weight_decay=0.01,
-        max_grad_norm=1.0,
-        lr_scheduler_type="cosine",
-        eval_strategy="epoch" if has_val else "no",
-        save_strategy="epoch" if has_val else "no",
-        load_best_model_at_end=has_val,
-        metric_for_best_model="eval_loss" if has_val else None,
-        seed=42,
-        report_to="none",
+        **_build_compatible_kwargs(
+            SFTConfig,
+            {
+                "output_dir": str(args.output_dir),
+                "dataset_text_field": "text",
+                "max_seq_length": args.max_seq_len,
+                "per_device_train_batch_size": args.batch_size,
+                "per_device_eval_batch_size": args.batch_size,
+                "gradient_accumulation_steps": args.grad_accum,
+                "warmup_ratio": 0.08,
+                "num_train_epochs": args.epochs,
+                "learning_rate": args.lr,
+                "fp16": not bf16_ok,
+                "bf16": bf16_ok,
+                "logging_steps": 1,
+                "optim": "adamw_8bit",
+                "weight_decay": 0.01,
+                "max_grad_norm": 1.0,
+                "lr_scheduler_type": "cosine",
+                "eval_strategy": "epoch" if has_val else "no",
+                "save_strategy": "epoch" if has_val else "no",
+                "load_best_model_at_end": has_val,
+                "metric_for_best_model": "eval_loss" if has_val else None,
+                "seed": 42,
+                "report_to": "none",
+            },
+        )
     )
 
     callbacks = [EarlyStoppingCallback(early_stopping_patience=2)] if has_val else []
     trainer = SFTTrainer(
-        model=model,
-        processing_class=tokenizer,
-        train_dataset=train_ds,
-        eval_dataset=val_ds,
-        args=sft_cfg,
-        callbacks=callbacks,
+        **_build_compatible_kwargs(
+            SFTTrainer,
+            {
+                "model": model,
+                "processing_class": text_tokenizer,
+                "train_dataset": train_ds,
+                "eval_dataset": val_ds,
+                "args": sft_cfg,
+                "callbacks": callbacks,
+            },
+        )
     )
 
     # Enmascaramiento de pérdida: entrena solo sobre respuestas y <tool_call> del asistente
@@ -263,25 +319,37 @@ def _run_vision_sft(args: argparse.Namespace, torch_mod: Any) -> None:
         finetune_vision=True,
     )
     bf16_ok = torch_mod.cuda.is_bf16_supported()
+    sft_cfg = SFTConfig(
+        **_build_compatible_kwargs(
+            SFTConfig,
+            {
+                "output_dir": str(args.output_dir),
+                "max_seq_length": args.max_seq_len,
+                "per_device_train_batch_size": args.batch_size,
+                "gradient_accumulation_steps": args.grad_accum,
+                "num_train_epochs": args.epochs,
+                "learning_rate": args.lr,
+                "fp16": not bf16_ok,
+                "bf16": bf16_ok,
+                "optim": "adamw_8bit",
+                "max_grad_norm": 1.0,
+                "remove_unused_columns": False,
+                "dataset_kwargs": {"skip_prepare_dataset": True},
+                "report_to": "none",
+            },
+        )
+    )
     trainer = SFTTrainer(
-        model=model,
-        tokenizer=tokenizer,
-        data_collator=UnslothVisionDataCollator(model, tokenizer),
-        train_dataset=converted,
-        args=SFTConfig(
-            output_dir=str(args.output_dir),
-            per_device_train_batch_size=args.batch_size,
-            gradient_accumulation_steps=args.grad_accum,
-            num_train_epochs=args.epochs,
-            learning_rate=args.lr,
-            fp16=not bf16_ok,
-            bf16=bf16_ok,
-            optim="adamw_8bit",
-            max_grad_norm=1.0,
-            remove_unused_columns=False,
-            dataset_kwargs={"skip_prepare_dataset": True},
-            report_to="none",
-        ),
+        **_build_compatible_kwargs(
+            SFTTrainer,
+            {
+                "model": model,
+                "processing_class": tokenizer,
+                "data_collator": UnslothVisionDataCollator(model, tokenizer),
+                "train_dataset": converted,
+                "args": sft_cfg,
+            },
+        )
     )
     print(f"Iniciando Vision SFT ({len(converted)} ejemplos multimodales)...")
     trainer.train()
@@ -320,27 +388,39 @@ def _run_dpo(args: argparse.Namespace, torch_mod: Any) -> None:
         lora_dropout=args.lora_dropout,
         finetune_vision=False,
     )
+    text_tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
     bf16_ok = torch_mod.cuda.is_bf16_supported()
+    dpo_cfg = DPOConfig(
+        **_build_compatible_kwargs(
+            DPOConfig,
+            {
+                "output_dir": str(args.output_dir),
+                "per_device_train_batch_size": args.batch_size,
+                "gradient_accumulation_steps": args.grad_accum,
+                "num_train_epochs": args.epochs,
+                "learning_rate": args.lr,
+                "beta": args.beta,
+                "fp16": not bf16_ok,
+                "bf16": bf16_ok,
+                "optim": "adamw_8bit",
+                "max_length": args.max_seq_len,
+                "max_prompt_length": max(256, args.max_seq_len // 2),
+                "logging_steps": 1,
+                "report_to": "none",
+            },
+        )
+    )
     trainer = DPOTrainer(
-        model=model,
-        ref_model=None,
-        processing_class=tokenizer,
-        train_dataset=Dataset.from_list(formatted),
-        args=DPOConfig(
-            output_dir=str(args.output_dir),
-            per_device_train_batch_size=args.batch_size,
-            gradient_accumulation_steps=args.grad_accum,
-            num_train_epochs=args.epochs,
-            learning_rate=args.lr,
-            beta=args.beta,
-            fp16=not bf16_ok,
-            bf16=bf16_ok,
-            optim="adamw_8bit",
-            max_length=args.max_seq_len,
-            max_prompt_length=max(256, args.max_seq_len // 2),
-            logging_steps=1,
-            report_to="none",
-        ),
+        **_build_compatible_kwargs(
+            DPOTrainer,
+            {
+                "model": model,
+                "ref_model": None,
+                "processing_class": text_tokenizer,
+                "train_dataset": Dataset.from_list(formatted),
+                "args": dpo_cfg,
+            },
+        )
     )
     print(f"Iniciando DPO ({len(formatted)} pares, beta={args.beta})...")
     trainer.train()
@@ -390,6 +470,15 @@ def parse_args() -> argparse.Namespace:
 
 
 def entrenar(args: argparse.Namespace) -> None:
+    # Importar unsloth ANTES que torch/transformers/trl/peft para aplicar sus optimizaciones.
+    try:
+        import unsloth  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "Falta Unsloth o alguna dependencia (ej. unsloth_zoo). "
+            "Instala en Colab con: pip install -q unsloth unsloth_zoo"
+        ) from exc
+
     import torch
 
     if not torch.cuda.is_available():
