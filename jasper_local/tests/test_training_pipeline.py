@@ -51,7 +51,8 @@ class TrainingPipelineTests(unittest.TestCase):
     def test_seed_datasets_and_eval_cases_are_valid(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             reg = build_default_registry(Path(tmp))
-            valid_tools = set(reg.names())
+            valid_specs = {spec.name: spec for spec in reg.all_specs()}
+            valid_tools = set(valid_specs.keys())
 
             stats = construir_dataset(
                 seed_path=TRAINING_DIR / "seed_dataset.jsonl",
@@ -62,11 +63,29 @@ class TrainingPipelineTests(unittest.TestCase):
                 val_path=Path(tmp) / "val.jsonl",
                 dpo_out_path=Path(tmp) / "dpo.jsonl",
             )
-            self.assertGreaterEqual(stats["total_final"], 100)
+            self.assertGreaterEqual(stats["total_final"], 450)
             self.assertEqual(stats["descartados"], 0)
+            self.assertEqual(stats["total_final"], stats["seed_leidos"])
             self.assertGreater(stats["train_split"], stats["val_split"])
-            self.assertGreater(stats["val_split"], 5)
-            self.assertGreaterEqual(stats["dpo_total"], 15)
+            self.assertGreater(stats["val_split"], 50)
+            self.assertGreaterEqual(stats["dpo_total"], 85)
+            self.assertGreaterEqual(stats["con_tool_calls"], 220)
+            replay_ratio = (stats["total_final"] - stats["con_tool_calls"]) / stats["total_final"]
+            self.assertGreaterEqual(replay_ratio, 0.25)
+
+            # Verificar cobertura del 100% de herramientas registradas y argumentos válidos
+            used_tools: set[str] = set()
+            for line in (TRAINING_DIR / "seed_dataset.jsonl").read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                conv = json.loads(line)
+                for msg in conv["messages"]:
+                    for call in msg.get("tool_calls") or []:
+                        fn = call["function"]
+                        used_tools.add(fn["name"])
+                        ok, err = valid_specs[fn["name"]].validate_args(fn.get("arguments", {}))
+                        self.assertTrue(ok, f"Argumentos inválidos en {fn['name']}: {err}")
+            self.assertEqual(used_tools, valid_tools)
 
         cases = load_cases(TRAINING_DIR / "evaluation_cases.jsonl")
         self.assertGreaterEqual(len(cases), 18)

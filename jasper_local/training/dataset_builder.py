@@ -289,9 +289,28 @@ def construir_dataset(
     _escribir_jsonl(eff_train, train_items)
     _escribir_jsonl(eff_val, val_items)
 
-    # DPO dataset
+    # DPO dataset (filtrado de muletillas/vacíos y deduplicado por SHA-256)
     eff_dpo = dpo_out_path or output_path.with_name("dpo_dataset.jsonl")
-    dpo_all = [redact_obj(x) for x in dpo_seed_items] + _extraer_dpo_desde_raw(raw_items)
+    dpo_seen: set[str] = set()
+    dpo_all: list[dict[str, Any]] = []
+    for raw_pair in [*dpo_seed_items, *_extraer_dpo_desde_raw(raw_items)]:
+        pair = redact_obj(raw_pair)
+        chosen_list = pair.get("chosen") if isinstance(pair, dict) else None
+        if not isinstance(chosen_list, list) or not chosen_list:
+            continue
+        chosen_text = str(chosen_list[0].get("content") or "").strip()
+        if not chosen_text:
+            continue
+        chosen_low = chosen_text.lower()
+        if any(m in chosen_low for m in MULETILLAS_PROHIBIDAS):
+            continue
+        huella_dpo = hashlib.sha256(
+            json.dumps(pair, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        if huella_dpo in dpo_seen:
+            continue
+        dpo_seen.add(huella_dpo)
+        dpo_all.append(pair)
     _escribir_jsonl(eff_dpo, dpo_all)
 
     # Vision dataset (solo registros aprobados con imagen real referenciada en disco)
