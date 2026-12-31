@@ -1,0 +1,17 @@
+# Dependencias de ejecución 100% local en Windows 10/11 (costo cero)
+ollama>=0.4.7
+python-dotenv>=1.0.1
+psutil>=6.0.0
+mss>=9.0.1
+Pillow>=10.4.0
+pyautogui>=0.9.54
+
+# Voz bidireccional offline (STT + TTS)
+faster-whisper>=1.1.0
+sounddevice>=0.5.1
+numpy>=1.26.4,<2.2.0
+pyttsx3>=2.91
+piper-tts>=1.2.0; platform_system != "Windows"
+# Nota Windows: para piper-tts en Windows puedes instalar el binario oficial de
+# https://github.com/rhasspy/piper/releases y definir PIPER_BIN y PIPER_VOICE_MODEL en .env.
+# Si no está configurado, modules/voice.py activa automáticamente el fallback a pyttsx3.

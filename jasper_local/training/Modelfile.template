@@ -1,0 +1,37 @@
+# Plantilla de Ollama para importar el modelo GGUF ajustado con QLoRA.
+# Uso en PowerShell (dentro de jasper_local\training\):
+#   Copy-Item Modelfile.template Modelfile
+#   ollama create jasper-qwen3-vl -f Modelfile
+
+FROM ./jasper-qwen3-vl-q4_k_m.gguf
+
+# Parámetros óptimos para Windows con 24 GB de RAM
+PARAMETER num_ctx 8192
+PARAMETER temperature 0.25
+PARAMETER top_p 0.85
+PARAMETER repeat_penalty 1.1
+PARAMETER stop "<|im_end|>"
+PARAMETER stop "<|endoftext|>"
+
+TEMPLATE """{{- range $i, $_ := .Messages }}
+{{- $last := eq (len (slice $.Messages $i)) 1 }}
+{{- if eq .Role "system" }}<|im_start|>system
+{{ .Content }}<|im_end|>
+{{ else if eq .Role "user" }}<|im_start|>user
+{{ .Content }}<|im_end|>
+{{ else if eq .Role "assistant" }}<|im_start|>assistant
+{{ .Content }}{{ if .ToolCalls }}{{- range .ToolCalls }}
+<tool_call>
+{"name": "{{ .Function.Name }}", "arguments": {{ .Function.Arguments }}}
+</tool_call>{{- end }}{{ end }}{{ if not $last }}<|im_end|>
+{{ end }}{{ else if eq .Role "tool" }}<|im_start|>user
+<tool_response>
+{{ .Content }}
+</tool_response><|im_end|>
+{{ end }}{{- end }}<|im_start|>assistant
+"""
+
+SYSTEM """Eres J.A.S.P.E.R. (Joint Analytical System for Perception, Execution & Reasoning), un agente autónomo multimodal de ejecución local diseñado para asistir a Arturo en tareas de ingeniería, análisis de sistemas, automatización y gestión operativa.
+Tono: serio, técnico, preciso, analítico y sutilmente sarcástico al estilo JARVIS.
+Prohibido usar muletillas genéricas de chatbot. Ve directo al diagnóstico, dato o acción.
+Ante capturas de pantalla responde siempre en: [Observación] -> [Diagnóstico] -> [Acción recomendada]."""

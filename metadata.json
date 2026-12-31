@@ -1,0 +1,6 @@
+{
+  "name": "J.A.S.P.E.R.",
+  "description": "Joint Analytical System for Perception, Execution & Reasoning — Agente autónomo multimodal de ingeniería, telemetría local y análisis de sistemas.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
