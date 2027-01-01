@@ -18,6 +18,18 @@ def register_memory_tools(registry: Any) -> None:
             return "El contenido a recordar no puede estar vacío."
         categoria = str(args.get("categoria") or "general").strip()
         clave = str(args.get("clave") or "").strip()
+        fijar = bool(args.get("fijar", False))
+        expires_at: str | None = None
+        raw_exp = args.get("expira_en_dias")
+        if raw_exp is not None and str(raw_exp).strip() != "":
+            try:
+                dias = float(raw_exp)
+                if 0 < dias <= 3650:
+                    expires_at = (
+                        datetime.now(timezone.utc) + timedelta(days=dias)
+                    ).replace(microsecond=0).isoformat()
+            except (TypeError, ValueError):
+                return "El parámetro 'expira_en_dias' debe ser numérico positivo."
 
         embedding = None
         if ctx.llm_client is not None and ctx.config is not None:
@@ -31,6 +43,8 @@ def register_memory_tools(registry: Any) -> None:
             key=clave,
             source="agent",
             embedding=embedding,
+            pinned=fijar,
+            expires_at=expires_at,
         )
         return json.dumps(
             {
@@ -38,6 +52,8 @@ def register_memory_tools(registry: Any) -> None:
                 "id": fact["id"],
                 "category": fact["category"],
                 "key": fact["key"],
+                "pinned": bool(fact.get("pinned", False)),
+                "expires_at": fact.get("expires_at"),
                 "con_embedding": embedding is not None,
             },
             ensure_ascii=False,
@@ -50,7 +66,7 @@ def register_memory_tools(registry: Any) -> None:
         limite = max(1, min(15, int(args.get("limite") or 6)))
         if not consulta:
             facts = ctx.memory.listar_hechos(limite=limite)
-            return json.dumps({"resultados": facts}, ensure_ascii=False)
+            return json.dumps({"resultados": facts, "episodios": []}, ensure_ascii=False)
 
         q_emb = None
         if ctx.llm_client is not None and ctx.config is not None:
@@ -59,7 +75,15 @@ def register_memory_tools(registry: Any) -> None:
                 q_emb = ctx.llm_client.embed(consulta, model=emb_model)
 
         facts = ctx.memory.buscar_hechos(consulta, query_embedding=q_emb, limite=limite)
-        return json.dumps({"consulta": consulta, "resultados": facts}, ensure_ascii=False)
+        episodes = (
+            ctx.memory.buscar_episodios(consulta, limite=2)
+            if hasattr(ctx.memory, "buscar_episodios")
+            else []
+        )
+        return json.dumps(
+            {"consulta": consulta, "resultados": facts, "episodios": episodes},
+            ensure_ascii=False,
+        )
 
     def gestionar_recordatorio(args: dict[str, Any], ctx: ToolContext) -> str:
         if ctx.memory is None:
@@ -123,8 +147,10 @@ def register_memory_tools(registry: Any) -> None:
                 "type": "object",
                 "properties": {
                     "contenido": {"type": "string", "description": "Información concisa y factual a recordar."},
-                    "categoria": {"type": "string", "description": "Ej: preferencia, proyecto, hardware, entorno."},
+                    "categoria": {"type": "string", "description": "Ej: preferencia, proyecto, hardware, entorno, perfil."},
                     "clave": {"type": "string", "description": "Clave corta opcional para actualizar el hecho si ya existe."},
+                    "fijar": {"type": "boolean", "description": "Si es true, fija este hecho en el perfil núcleo permanente."},
+                    "expira_en_dias": {"type": "number", "description": "Días hasta expirar (opcional para datos temporales)."},
                 },
                 "required": ["contenido"],
             },
@@ -137,7 +163,7 @@ def register_memory_tools(registry: Any) -> None:
     registry.register(
         ToolSpec(
             name="buscar_memoria",
-            description="Busca hechos, preferencias o contexto previo en la memoria a largo plazo (búsqueda híbrida FTS5 + embeddings).",
+            description="Busca hechos, preferencias y episodios previos en la memoria a largo plazo (FTS5 + embeddings + recencia).",
             parameters={
                 "type": "object",
                 "properties": {

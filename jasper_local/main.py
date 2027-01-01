@@ -12,7 +12,12 @@ from core.logging_utils import setup_logging
 from core.memory import JasperMemory
 from core.policy import ConfirmationRequest, PolicyEngine
 from daemon.proactive import ProactiveDaemon
-from modules.voice import VoiceInterface, split_complete_sentences
+from modules.voice import (
+    VoiceInterface,
+    build_presence_greeting,
+    is_quiet_hours,
+    split_complete_sentences,
+)
 from tools import build_default_registry
 from tools.mcp_client import MCPClientManager
 
@@ -91,8 +96,17 @@ def _run_interactive(args: argparse.Namespace) -> int:
     def _on_proactive(event: AgentEvent) -> None:
         if event.type == "proactive_alert":
             sev = str(event.payload.get("severity", "info")).upper()
-            msg = event.payload.get("message", "")
+            msg = str(event.payload.get("message", ""))
             print(f"\n  [ALERTA PROACTIVA · {sev}] {msg}")
+            if (
+                CONFIG.presence_enabled
+                and CONFIG.presence_speak_alerts
+                and voice is not None
+                and modo_actual in {"voz", "handsfree"}
+                and (sev == "CRITICAL" or not is_quiet_hours(CONFIG.presence_quiet_hours))
+            ):
+                voice.play_earcon("alert")
+                voice.hablar_oracion(msg)
 
     event_bus.subscribe(_on_proactive)
 
@@ -116,16 +130,19 @@ def _run_interactive(args: argparse.Namespace) -> int:
 
     daemon.start()
     think_activo = CONFIG.think_by_default
+    greeting = build_presence_greeting(memory) if CONFIG.presence_enabled else "En línea. Sistemas operativos."
     print(
-        f"En línea. Modelo: {args.modelo} | Modo: {modo_actual} | Sesión: {args.sesion} | "
+        f"{greeting}\n"
+        f"Modelo: {args.modelo} | Modo: {modo_actual} | Sesión: {args.sesion} | "
         f"Tools: {len(registry.names())} ({CONFIG.tool_selection_mode}, MCP: {mcp_count}) | "
-        f"Think: {'on' if think_activo else 'off'}\n"
-        "Comandos: /voz, /handsfree, /texto, /profundo, /estado, /memoria, /recordatorios, /tools, /limpiar, salir\n"
+        f"Think: {'on' if think_activo else 'off'} | Voz DSP: {CONFIG.voice_profile}\n"
+        "Comandos: /voz, /handsfree, /texto, /profundo, /estado, /memoria, /fijar <texto>, /presencia, /recordatorios, /tools, /limpiar, salir\n"
     )
 
     if modo_actual in {"voz", "handsfree"}:
         voice = VoiceInterface()
-        voice.hablar("En línea. Sistemas operativos.")
+        voice.play_earcon("startup")
+        voice.hablar(greeting)
 
     try:
         while True:
@@ -194,6 +211,7 @@ def _run_interactive(args: argparse.Namespace) -> int:
                     if voice is None:
                         voice = VoiceInterface()
                     print("J.A.S.P.E.R.: Modo voz activado.")
+                    voice.play_earcon("wake")
                     voice.hablar("Modo voz operativo.")
                     continue
                 if entrada == "/handsfree":
@@ -215,13 +233,40 @@ def _run_interactive(args: argparse.Namespace) -> int:
                     if not entrada:
                         continue
                     turno_think = True
+                elif entrada.startswith("/fijar "):
+                    texto_pin = entrada[len("/fijar ") :].strip()
+                    if texto_pin:
+                        fact = memory.guardar_hecho(
+                            content=texto_pin,
+                            category="perfil",
+                            source="user",
+                            pinned=True,
+                        )
+                        print(f"J.A.S.P.E.R.: Hecho fijado en perfil núcleo [{fact['id'][:8]}].")
+                    continue
+                elif entrada == "/presencia":
+                    estado_silencio = "sí" if is_quiet_hours(CONFIG.presence_quiet_hours) else "no"
+                    print(
+                        f"\n[Presencia J.A.S.P.E.R.]\n"
+                        f"  Perfil voz  : {CONFIG.voice_profile} (DSP={'on' if CONFIG.voice_postprocess else 'off'}, earcons={'on' if CONFIG.voice_earcons else 'off'})\n"
+                        f"  Alertas voz : {'on' if CONFIG.presence_speak_alerts else 'off'} | Horario silencio: {CONFIG.presence_quiet_hours or 'desactivado'} (activo ahora: {estado_silencio})\n"
+                        f"  Saludo      : {build_presence_greeting(memory)}"
+                    )
+                    continue
                 elif entrada == "/estado":
                     entrada = "Ejecuta estado_sistema y dame un resumen técnico breve."
                 elif entrada == "/memoria":
+                    pinned = memory.listar_hechos_fijados(limite=10)
                     facts = memory.listar_hechos(limite=15)
-                    print(f"\n[Memoria persistente: {len(facts)} hechos]")
+                    episodes = memory.listar_episodios(limite=5)
+                    print(f"\n[Perfil fijado: {len(pinned)} | Hechos activos: {len(facts)} | Episodios recientes: {len(episodes)}]")
+                    for f in pinned:
+                        print(f"  * [FIJADO · {f['category']}] {f['content']}")
                     for f in facts:
-                        print(f"  - [{f['category']}] {f['content']}")
+                        if not f.get("pinned"):
+                            print(f"  - [{f['category']}] {f['content']}")
+                    for ep in episodes:
+                        print(f"  # ({ep['outcome']}) {ep['title']}")
                     continue
                 elif entrada == "/recordatorios":
                     rems = memory.listar_recordatorios()

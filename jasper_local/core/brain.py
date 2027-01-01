@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
-from config import CONFIG, JasperConfig, SYSTEM_PROMPT, build_system_prompt
+from config import CONFIG, JasperConfig, SYSTEM_PROMPT, build_system_prompt, build_turn_context_block
 from core.events import AgentEvent, EventBus
 from core.logging_utils import TurnMetrics, get_logger
 from core.memory import JasperMemory
@@ -90,20 +90,42 @@ def prune_history_tool_safe(
 
 
 def _build_compact_summary(previous_summary: str, dropped_messages: list[dict[str, Any]]) -> str:
-    """Compacta mensajes antiguos en un resumen conciso sin costo extra de inferencia."""
-    snippets: list[str] = []
+    """Compacta mensajes antiguos en bloques estructurados sin costo extra de inferencia."""
+    temas: list[str] = []
+    herramientas: list[str] = []
+    conclusiones: list[str] = []
+
     for msg in dropped_messages:
         role = msg.get("role", "")
         content = (msg.get("content") or "").strip().replace("\n", " ")
-        if role not in {"user", "assistant"} or not content:
-            continue
-        label = "Arturo" if role == "user" else "J.A.S.P.E.R."
-        snippets.append(f"{label}: {content[:120]}")
-    if not snippets:
+        if role == "user" and content:
+            temas.append(content[:90])
+        elif role == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                name = str(((tc or {}).get("function") or {}).get("name") or "").strip()
+                if name and name not in herramientas:
+                    herramientas.append(name)
+            if content:
+                conclusiones.append(content[:100])
+        elif role == "tool" and msg.get("tool_name"):
+            tname = str(msg["tool_name"]).strip()
+            if tname and tname not in herramientas:
+                herramientas.append(tname)
+
+    if not (temas or herramientas or conclusiones):
         return previous_summary
-    merged = " | ".join(snippets[-8:])
-    combined = f"{previous_summary} | {merged}".strip(" |") if previous_summary else merged
-    return combined[-900:]
+
+    blocks: list[str] = []
+    if temas:
+        blocks.append(f"Temas: {'; '.join(temas[-4:])}")
+    if herramientas:
+        blocks.append(f"Herramientas: {', '.join(herramientas[-8:])}")
+    if conclusiones:
+        blocks.append(f"Conclusiones: {'; '.join(conclusiones[-4:])}")
+
+    merged = " | ".join(blocks)
+    combined = f"{previous_summary} || {merged}".strip(" |") if previous_summary else merged
+    return combined[-950:]
 
 
 def _build_recovery_hint(
@@ -222,26 +244,66 @@ class JasperBrain:
             return True
         return _do_warmup()
 
-    def _refresh_system_prompt(self, user_query: str, voice_mode: bool) -> None:
-        """Enriquece el system prompt con memoria semántica relevante y alertas activas."""
+    def _build_static_system_prompt(self) -> str:
+        """Prompt de sistema estable (solo SYSTEM_PROMPT + hechos fijados) para preservar caché KV en llama-server."""
+        pinned = (
+            self.memory.listar_hechos_fijados(limite=5)
+            if hasattr(self.memory, "listar_hechos_fijados")
+            else []
+        )
+        return build_system_prompt(
+            pinned_facts=pinned,
+            include_runtime_context=False,
+        )
+
+    def _build_ephemeral_turn_context(self, user_query: str, voice_mode: bool) -> str:
+        """Construye el bloque efímero del turno sin invalidar la caché KV del mensaje #0."""
         q_emb = None
         if self.config.embedding_model:
             q_emb = self.client.embed(user_query, model=self.config.embedding_model)
-        relevant_facts = self.memory.buscar_hechos(
-            user_query, query_embedding=q_emb, limite=5
+        pinned_ids = {
+            f["id"]
+            for f in (
+                self.memory.listar_hechos_fijados(limite=5)
+                if hasattr(self.memory, "listar_hechos_fijados")
+                else []
+            )
+        }
+        relevant_facts = [
+            f
+            for f in self.memory.buscar_hechos(user_query, query_embedding=q_emb, limite=5)
+            if f.get("id") not in pinned_ids
+        ]
+        episodes = (
+            self.memory.buscar_episodios(user_query, limite=2)
+            if hasattr(self.memory, "buscar_episodios")
+            else []
+        )
+        upcoming = (
+            self.memory.obtener_pendientes_inminentes(hours=2, max_tasks=3)
+            if hasattr(self.memory, "obtener_pendientes_inminentes")
+            else []
         )
         session = self.memory.obtener_sesion(self.session_id) or {}
         summary = str(session.get("summary") or "")
         alerts = self.memory.listar_alertas(only_unacked=True, limite=3)
-        prompt = build_system_prompt(
+        return build_turn_context_block(
+            workspace_dir=self.config.workspace_dir,
             memory_facts=relevant_facts,
+            episodes=episodes,
             session_summary=summary,
             proactive_alerts=alerts,
+            upcoming_items=upcoming,
             voice_mode=voice_mode,
-            workspace_dir=self.config.workspace_dir,
+            include_runtime_context=True,
         )
+
+    def _refresh_system_prompt(self, user_query: str = "", voice_mode: bool = False) -> None:
+        """Mantiene estable self.historial[0] (KV-cache friendly)."""
+        prompt = self._build_static_system_prompt()
         if self.historial and self.historial[0].get("role") == "system":
-            self.historial[0] = {"role": "system", "content": prompt}
+            if self.historial[0].get("content") != prompt:
+                self.historial[0] = {"role": "system", "content": prompt}
         else:
             self.historial.insert(0, {"role": "system", "content": prompt})
 
@@ -382,6 +444,14 @@ class JasperBrain:
             self.session_id, "user", contenido_usuario, has_image=has_image
         )
 
+        # Contexto efímero por turno (no muta self.historial ni invalida caché KV de historial[0])
+        ephemeral_ctx = self._build_ephemeral_turn_context(entrada_usuario, modo_voz)
+        ephemeral_user_content = (
+            f"[CONTEXTO DEL TURNO — efímero]\n{ephemeral_ctx}\n\n[MENSAJE]\n{contenido_usuario}"
+            if ephemeral_ctx
+            else contenido_usuario
+        )
+
         use_smart = self.config.tool_selection_mode == "smart"
         llm_tools = self.registry.select_tools_for_query(
             entrada_usuario,
@@ -402,9 +472,16 @@ class JasperBrain:
                 round_thinking: list[str] = []
                 tool_calls: list[dict[str, Any]] = []
 
+                llm_messages = list(self.historial)
+                if ephemeral_ctx:
+                    for idx in range(len(llm_messages) - 1, -1, -1):
+                        if llm_messages[idx] is user_msg:
+                            llm_messages[idx] = {**user_msg, "content": ephemeral_user_content}
+                            break
+
                 for chunk in self.client.chat_stream(
                     model=active_model,
-                    messages=self.historial,
+                    messages=llm_messages,
                     tools=llm_tools,
                     options={
                         "num_ctx": self.config.num_ctx,

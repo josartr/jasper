@@ -269,6 +269,54 @@ class BrainTests(unittest.TestCase):
             finally:
                 mem.cerrar()
 
+    def test_kv_stable_system_prompt_and_ephemeral_memory_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = JasperConfig(db_path=root / "m.db", workspace_dir=root / "ws")
+            mem = JasperMemory(cfg.db_path)
+            mem.guardar_hecho("Arturo vive en Santiago de Chile", category="perfil", pinned=True)
+            mem.guardar_hecho("El router de la oficina usa la red 192.168.10.1", category="red")
+            mem.guardar_episodio(
+                session_id="prev-session",
+                title="Revisión de router",
+                summary="Se reviso el router de la oficina y se reinicio la interfaz WAN",
+                outcome="completed",
+                tags=["router", "red"],
+            )
+            fake = _FakeLLMClient(
+                [
+                    [StreamChunk(content="Entendido, revisaré el router.", done=True)],
+                    [StreamChunk(content="Sin más novedades.", done=True)],
+                ]
+            )
+            try:
+                brain = JasperBrain(memory=mem, config=cfg, llm_client=fake, session_id="kv1")
+                brain.procesar_turno("Revisa qué sabemos del router de la oficina")
+                sys_turn1 = brain.historial[0]["content"]
+                sent_turn1_msgs = fake.calls[0]["messages"]
+                sent_user_1 = [m for m in sent_turn1_msgs if m.get("role") == "user"][-1]["content"]
+
+                self.assertIn("Santiago de Chile", sys_turn1)
+                self.assertNotIn("192.168.10.1", sys_turn1)
+                self.assertIn("[CONTEXTO DEL TURNO — efímero]", sent_user_1)
+                self.assertIn("192.168.10.1", sent_user_1)
+                self.assertIn("interfaz WAN", sent_user_1)
+
+                brain.procesar_turno("Gracias, todo claro")
+                sys_turn2 = brain.historial[0]["content"]
+                self.assertEqual(sys_turn1, sys_turn2)
+
+                # Ni self.historial ni SQLite deben contener el bloque efímero
+                for msg in brain.historial:
+                    if msg.get("role") == "user":
+                        self.assertNotIn("[CONTEXTO DEL TURNO — efímero]", str(msg.get("content") or ""))
+                persisted = mem.cargar_historial("kv1")
+                for msg in persisted:
+                    if msg.get("role") == "user":
+                        self.assertNotIn("[CONTEXTO DEL TURNO — efímero]", str(msg.get("content") or ""))
+            finally:
+                mem.cerrar()
+
 
 if __name__ == "__main__":
     unittest.main()

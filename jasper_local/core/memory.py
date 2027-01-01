@@ -7,8 +7,9 @@ import os
 import re
 import sqlite3
 import threading
+import unicodedata
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -18,10 +19,32 @@ _WS_SKIP_EXTS = {
     ".pdf", ".zip", ".tar", ".gz", ".db", ".sqlite", ".gguf",
     ".bin", ".exe", ".dll", ".so",
 }
+_STOPWORDS = frozenset(
+    {
+        "de", "la", "el", "los", "las", "un", "una", "unos", "unas", "en", "por", "para",
+        "con", "sin", "sobre", "que", "como", "cuando", "donde", "quien", "cual", "cuales",
+        "mi", "mis", "tu", "tus", "su", "sus", "del", "al", "lo", "le", "les", "se", "me",
+        "te", "nos", "es", "son", "fue", "ser", "esta", "estan", "hay", "tengo", "tienes",
+        "tiene", "quiero", "puedes", "dime", "hola", "y", "o", "a", "si", "no", "mas", "muy",
+        "the", "and", "for", "with", "that", "this", "from", "have", "what", "how", "about",
+        "your", "are", "was", "were", "can", "will",
+    }
+)
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _strip_accents(text: str) -> str:
+    nfd = unicodedata.normalize("NFD", text or "")
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+
+
+def _meaningful_tokens(text: str) -> set[str]:
+    norm = _strip_accents(text or "").lower()
+    raw = re.findall(r"[0-9a-z_]+", norm)
+    return {t for t in raw if len(t) >= 3 and t not in _STOPWORDS}
 
 
 def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
@@ -36,22 +59,24 @@ def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
 
 
 def _sanitize_fts_query(query: str) -> str:
-    tokens = re.findall(r"[0-9A-Za-zÁÉÍÓÚáéíóúÑñÜü_]+", query or "")
-    tokens = [t for t in tokens if len(t) >= 2]
-    if not tokens:
+    raw_tokens = re.findall(r"[0-9A-Za-zÁÉÍÓÚáéíóúÑñÜü_]+", query or "")
+    base_tokens = [t for t in raw_tokens if len(t) >= 2]
+    if not base_tokens:
         return ""
-    return " OR ".join(f'"{t}"*' for t in tokens[:10])
+    filtered = [t for t in base_tokens if _strip_accents(t).lower() not in _STOPWORDS]
+    chosen = filtered if filtered else base_tokens
+    return " OR ".join(f'"{t}"*' for t in chosen[:10])
 
 
 class JasperMemory:
     """
-    Gestiona 3 niveles de memoria y estado operativo en SQLite WAL:
-      1. Sesiones y mensajes con resúmenes compactados (memoria de trabajo).
-      2. Hechos semánticos con FTS5 + embeddings locales opcionales (largo plazo).
-      3. Episodios, auditoría inmutable, recordatorios, alertas proactivas y RAG de workspace.
+    Gestiona memoria de largo plazo y estado operativo en SQLite WAL:
+      1. Sesiones y mensajes con resúmenes compactados estructurados.
+      2. Hechos semánticos con FTS5, stopwords, recencia, refuerzo, pinning, TTL y deduplicación.
+      3. Episodios indexados (episodes_fts), auditoría, recordatorios, tareas, agenda, alertas y RAG.
     """
 
-    SCHEMA_VERSION = 4
+    SCHEMA_VERSION = 5
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
@@ -59,6 +84,7 @@ class JasperMemory:
         self._lock = threading.RLock()
         self._fts_enabled = False
         self._ws_fts_enabled = False
+        self._ep_fts_enabled = False
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._inicializar_esquema()
@@ -139,6 +165,21 @@ class JasperMemory:
                 )
                 """
             )
+            # Migración segura v5 para columnas de memoria a largo plazo real en facts
+            fact_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(facts)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+                ("access_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_accessed_at", "TEXT"),
+                ("expires_at", "TEXT"),
+                ("superseded_by", "TEXT"),
+            ):
+                if col_name not in fact_cols:
+                    self._conn.execute(f"ALTER TABLE facts ADD COLUMN {col_name} {col_ddl}")
+
             self._conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_facts_cat_key
@@ -198,6 +239,54 @@ class JasperMemory:
                 )
                 """
             )
+            if self._fts_enabled:
+                try:
+                    self._conn.execute(
+                        """
+                        CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
+                            episode_id UNINDEXED,
+                            title,
+                            summary,
+                            tags
+                        )
+                        """
+                    )
+                    self._conn.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS trg_episodes_ai AFTER INSERT ON episodes BEGIN
+                            INSERT INTO episodes_fts(episode_id, title, summary, tags)
+                            VALUES (new.id, new.title, new.summary, new.tags_json);
+                        END
+                        """
+                    )
+                    self._conn.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS trg_episodes_ad AFTER DELETE ON episodes BEGIN
+                            DELETE FROM episodes_fts WHERE episode_id = old.id;
+                        END
+                        """
+                    )
+                    self._conn.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS trg_episodes_au AFTER UPDATE ON episodes BEGIN
+                            DELETE FROM episodes_fts WHERE episode_id = old.id;
+                            INSERT INTO episodes_fts(episode_id, title, summary, tags)
+                            VALUES (new.id, new.title, new.summary, new.tags_json);
+                        END
+                        """
+                    )
+                    ep_cnt = self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
+                    ep_fts_cnt = self._conn.execute("SELECT COUNT(*) FROM episodes_fts").fetchone()[0]
+                    if ep_cnt > 0 and ep_fts_cnt == 0:
+                        self._conn.execute(
+                            """
+                            INSERT INTO episodes_fts(episode_id, title, summary, tags)
+                            SELECT id, title, summary, tags_json FROM episodes
+                            """
+                        )
+                    self._ep_fts_enabled = True
+                except sqlite3.OperationalError:
+                    self._ep_fts_enabled = False
 
             self._conn.execute(
                 """
@@ -554,20 +643,29 @@ class JasperMemory:
         confidence: float = 1.0,
         source: str = "user",
         embedding: list[float] | None = None,
+        pinned: bool = False,
+        expires_at: str | None = None,
+        deduplicate: bool = True,
     ) -> dict[str, Any]:
         clean_content = content.strip()
         if not clean_content:
             raise ValueError("El contenido del hecho no puede estar vacío.")
         clean_cat = category.strip().lower() or "general"
         clean_key = key.strip().lower()
+        clean_exp = (expires_at or "").strip() or None
         now = _utc_now()
         emb_json = json.dumps(embedding) if embedding else None
+        pin_int = 1 if pinned else 0
+        cols = (
+            "id, category, key, content, confidence, source, "
+            "pinned, access_count, last_accessed_at, expires_at, created_at, updated_at"
+        )
 
         with self._lock, self._conn:
             existing = None
             if clean_key:
                 existing = self._conn.execute(
-                    "SELECT id FROM facts WHERE category = ? AND key = ?",
+                    "SELECT id FROM facts WHERE category = ? AND key = ? AND superseded_by IS NULL",
                     (clean_cat, clean_key),
                 ).fetchone()
 
@@ -576,85 +674,196 @@ class JasperMemory:
                 self._conn.execute(
                     """
                     UPDATE facts
-                    SET content = ?, confidence = ?, source = ?, embedding_json = ?, updated_at = ?
+                    SET content = ?, confidence = ?, source = ?, embedding_json = ?,
+                        pinned = ?, expires_at = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (clean_content, float(confidence), source, emb_json, now, fact_id),
+                    (clean_content, float(confidence), source, emb_json, pin_int, clean_exp, now, fact_id),
                 )
             else:
                 fact_id = str(uuid.uuid4())
                 self._conn.execute(
                     """
-                    INSERT INTO facts(id, category, key, content, confidence, source, embedding_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO facts(
+                        id, category, key, content, confidence, source, embedding_json,
+                        pinned, access_count, last_accessed_at, expires_at, superseded_by,
+                        created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, NULL, ?, ?)
                     """,
-                    (fact_id, clean_cat, clean_key, clean_content, float(confidence), source, emb_json, now, now),
+                    (
+                        fact_id,
+                        clean_cat,
+                        clean_key,
+                        clean_content,
+                        float(confidence),
+                        source,
+                        emb_json,
+                        pin_int,
+                        clean_exp,
+                        now,
+                        now,
+                    ),
                 )
-            row = self._conn.execute(
-                "SELECT id, category, key, content, confidence, source, created_at, updated_at FROM facts WHERE id = ?",
-                (fact_id,),
-            ).fetchone()
+                if deduplicate:
+                    new_tokens = _meaningful_tokens(clean_content)
+                    candidates = self._conn.execute(
+                        """
+                        SELECT id, content, embedding_json
+                        FROM facts
+                        WHERE category = ? AND id != ? AND superseded_by IS NULL
+                        """,
+                        (clean_cat, fact_id),
+                    ).fetchall()
+                    for cand in candidates:
+                        is_dup = False
+                        if new_tokens:
+                            old_tokens = _meaningful_tokens(cand["content"])
+                            if old_tokens:
+                                union = new_tokens | old_tokens
+                                jaccard = len(new_tokens & old_tokens) / max(1, len(union))
+                                if jaccard >= 0.55:
+                                    is_dup = True
+                        if not is_dup and embedding and cand["embedding_json"]:
+                            try:
+                                old_vec = json.loads(cand["embedding_json"])
+                                if isinstance(old_vec, list) and _cosine_similarity(embedding, old_vec) >= 0.88:
+                                    is_dup = True
+                            except (json.JSONDecodeError, TypeError):
+                                pass
+                        if is_dup:
+                            self._conn.execute(
+                                "UPDATE facts SET superseded_by = ?, updated_at = ? WHERE id = ?",
+                                (fact_id, now, cand["id"]),
+                            )
+
+            row = self._conn.execute(f"SELECT {cols} FROM facts WHERE id = ?", (fact_id,)).fetchone()
         return dict(row)
 
-    def listar_hechos(self, category: str | None = None, limite: int = 100) -> list[dict[str, Any]]:
+    def listar_hechos(
+        self,
+        category: str | None = None,
+        limite: int = 100,
+        include_superseded: bool = False,
+        include_expired: bool = False,
+    ) -> list[dict[str, Any]]:
+        now_iso = _utc_now()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if category:
+            clauses.append("category = ?")
+            params.append(category.strip().lower())
+        if not include_superseded:
+            clauses.append("superseded_by IS NULL")
+        if not include_expired:
+            clauses.append("(expires_at IS NULL OR expires_at = '' OR expires_at > ?)")
+            params.append(now_iso)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limite)
+        cols = (
+            "id, category, key, content, confidence, source, "
+            "pinned, access_count, last_accessed_at, expires_at, created_at, updated_at"
+        )
         with self._lock:
-            if category:
-                rows = self._conn.execute(
-                    """
-                    SELECT id, category, key, content, confidence, source, created_at, updated_at
-                    FROM facts WHERE category = ?
-                    ORDER BY updated_at DESC LIMIT ?
-                    """,
-                    (category.strip().lower(), limite),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT id, category, key, content, confidence, source, created_at, updated_at
-                    FROM facts ORDER BY updated_at DESC LIMIT ?
-                    """,
-                    (limite,),
-                ).fetchall()
+            rows = self._conn.execute(
+                f"SELECT {cols} FROM facts {where} ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
         return [dict(r) for r in rows]
+
+    def listar_hechos_fijados(self, limite: int = 5) -> list[dict[str, Any]]:
+        now_iso = _utc_now()
+        cols = (
+            "id, category, key, content, confidence, source, "
+            "pinned, access_count, last_accessed_at, expires_at, created_at, updated_at"
+        )
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT {cols} FROM facts
+                WHERE pinned = 1 AND superseded_by IS NULL
+                  AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (now_iso, max(1, int(limite))),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def fijar_hecho(self, fact_id: str, pinned: bool = True) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE facts SET pinned = ?, updated_at = ? WHERE id = ?",
+                (1 if pinned else 0, _utc_now(), fact_id),
+            )
+            return cur.rowcount > 0
 
     def eliminar_hecho(self, fact_id: str) -> bool:
         with self._lock, self._conn:
             cur = self._conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
             return cur.rowcount > 0
 
+    @staticmethod
+    def _recency_and_reinforcement_weight(row_dict: dict[str, Any], now_dt: datetime) -> float:
+        ref_iso = str(row_dict.get("last_accessed_at") or row_dict.get("updated_at") or "")
+        age_days = 0.0
+        if ref_iso:
+            try:
+                parsed = datetime.fromisoformat(ref_iso.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                age_days = max(0.0, (now_dt - parsed.astimezone(timezone.utc)).total_seconds() / 86400.0)
+            except ValueError:
+                age_days = 0.0
+        recency = max(0.45, 0.5 ** (age_days / 60.0))
+        access_count = max(0, int(row_dict.get("access_count") or 0))
+        reinforcement = 1.0 + min(0.35, 0.05 * math.log1p(access_count))
+        confidence = max(0.2, float(row_dict.get("confidence") or 1.0))
+        pin_boost = 1.15 if row_dict.get("pinned") else 1.0
+        return confidence * recency * reinforcement * pin_boost
+
     def buscar_hechos(
         self,
         query: str,
         query_embedding: list[float] | None = None,
         limite: int = 6,
+        touch_access: bool = True,
     ) -> list[dict[str, Any]]:
-        """Búsqueda híbrida: FTS5 BM25 + similitud coseno con embeddings si están disponibles."""
+        """Búsqueda híbrida: FTS5 BM25 (sin stopwords) + embeddings + recencia + refuerzo."""
         scores: dict[str, float] = {}
         rows_by_id: dict[str, dict[str, Any]] = {}
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        fact_cols = (
+            "id, category, key, content, confidence, source, "
+            "pinned, access_count, last_accessed_at, expires_at, created_at, updated_at"
+        )
+        f_cols_pref = (
+            "f.id, f.category, f.key, f.content, f.confidence, f.source, "
+            "f.pinned, f.access_count, f.last_accessed_at, f.expires_at, f.created_at, f.updated_at"
+        )
 
         with self._lock:
-            # 1) Búsqueda léxica FTS5
+            # 1) Búsqueda léxica FTS5 (activos y no expirados)
             fts_q = _sanitize_fts_query(query)
             if self._fts_enabled and fts_q:
                 try:
                     fts_rows = self._conn.execute(
-                        """
-                        SELECT f.id, f.category, f.key, f.content, f.confidence, f.source,
-                               f.created_at, f.updated_at, bm25(facts_fts) AS rank
+                        f"""
+                        SELECT {f_cols_pref}, bm25(facts_fts) AS rank
                         FROM facts_fts
                         JOIN facts f ON f.id = facts_fts.fact_id
                         WHERE facts_fts MATCH ?
+                          AND f.superseded_by IS NULL
+                          AND (f.expires_at IS NULL OR f.expires_at = '' OR f.expires_at > ?)
                         ORDER BY rank
                         LIMIT ?
                         """,
-                        (fts_q, max(limite * 3, 15)),
+                        (fts_q, now_iso, max(limite * 3, 15)),
                     ).fetchall()
                     for idx, row in enumerate(fts_rows):
                         fid = row["id"]
-                        rows_by_id[fid] = {
-                            k: row[k]
-                            for k in ("id", "category", "key", "content", "confidence", "source", "created_at", "updated_at")
-                        }
+                        rows_by_id[fid] = {k: row[k] for k in fact_cols.replace(" ", "").split(",")}
                         scores[fid] = scores.get(fid, 0.0) + (1.0 / (1.0 + idx * 0.25))
                 except sqlite3.OperationalError:
                     pass
@@ -663,14 +872,16 @@ class JasperMemory:
             if not rows_by_id and (query or "").strip():
                 pattern = f"%{query.strip()}%"
                 like_rows = self._conn.execute(
-                    """
-                    SELECT id, category, key, content, confidence, source, created_at, updated_at
+                    f"""
+                    SELECT {fact_cols}
                     FROM facts
-                    WHERE content LIKE ? OR key LIKE ? OR category LIKE ?
+                    WHERE (content LIKE ? OR key LIKE ? OR category LIKE ?)
+                      AND superseded_by IS NULL
+                      AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)
                     ORDER BY updated_at DESC
                     LIMIT ?
                     """,
-                    (pattern, pattern, pattern, limite * 2),
+                    (pattern, pattern, pattern, now_iso, limite * 2),
                 ).fetchall()
                 for idx, row in enumerate(like_rows):
                     fid = row["id"]
@@ -680,11 +891,14 @@ class JasperMemory:
             # 3) Re-ranking semántico con embeddings locales opcionales
             if query_embedding:
                 emb_rows = self._conn.execute(
-                    """
-                    SELECT id, category, key, content, confidence, source,
-                           embedding_json, created_at, updated_at
-                    FROM facts WHERE embedding_json IS NOT NULL
-                    """
+                    f"""
+                    SELECT {fact_cols}, embedding_json
+                    FROM facts
+                    WHERE embedding_json IS NOT NULL
+                      AND superseded_by IS NULL
+                      AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)
+                    """,
+                    (now_iso,),
                 ).fetchall()
                 for row in emb_rows:
                     try:
@@ -695,21 +909,35 @@ class JasperMemory:
                         if sim >= 0.25:
                             fid = row["id"]
                             if fid not in rows_by_id:
-                                rows_by_id[fid] = {
-                                    k: row[k]
-                                    for k in ("id", "category", "key", "content", "confidence", "source", "created_at", "updated_at")
-                                }
+                                rows_by_id[fid] = {k: row[k] for k in fact_cols.replace(" ", "").split(",")}
                             scores[fid] = scores.get(fid, 0.0) + sim * 1.4
                     except (json.JSONDecodeError, TypeError):
                         continue
 
-        ranked = sorted(rows_by_id.values(), key=lambda r: scores.get(r["id"], 0.0), reverse=True)
-        for item in ranked:
-            item["score"] = round(scores.get(item["id"], 0.0), 4)
-        return ranked[:limite]
+            final_scores: dict[str, float] = {}
+            for fid, base_sc in scores.items():
+                weight = self._recency_and_reinforcement_weight(rows_by_id[fid], now_dt)
+                final_scores[fid] = base_sc * weight
+
+            ranked = sorted(rows_by_id.values(), key=lambda r: final_scores.get(r["id"], 0.0), reverse=True)
+            top = ranked[:limite]
+
+            if touch_access and top:
+                with self._conn:
+                    self._conn.executemany(
+                        "UPDATE facts SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?",
+                        [(now_iso, item["id"]) for item in top],
+                    )
+                for item in top:
+                    item["access_count"] = int(item.get("access_count") or 0) + 1
+                    item["last_accessed_at"] = now_iso
+
+        for item in top:
+            item["score"] = round(final_scores.get(item["id"], 0.0), 4)
+        return top
 
     # ------------------------------------------------------------------
-    # Episodios
+    # Episodios (indexados con episodes_fts)
     # ------------------------------------------------------------------
     def guardar_episodio(
         self,
@@ -738,6 +966,97 @@ class JasperMemory:
             "tags": tags or [],
             "created_at": now,
         }
+
+    def buscar_episodios(
+        self,
+        query: str,
+        limite: int = 3,
+        only_completed: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Busca episodios relevantes previos usando episodes_fts BM25 con fallback LIKE."""
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return []
+        rows: list[sqlite3.Row] = []
+        outcome_clause = "AND e.outcome = 'completed'" if only_completed else ""
+        plain_outcome = "AND outcome = 'completed'" if only_completed else ""
+
+        with self._lock:
+            fts_q = _sanitize_fts_query(clean_q)
+            if self._ep_fts_enabled and fts_q:
+                try:
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT e.*, bm25(episodes_fts) AS rank
+                        FROM episodes_fts
+                        JOIN episodes e ON e.id = episodes_fts.episode_id
+                        WHERE episodes_fts MATCH ? {outcome_clause}
+                        ORDER BY rank, e.created_at DESC
+                        LIMIT ?
+                        """,
+                        (fts_q, max(1, int(limite))),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+            if not rows:
+                tokens = sorted(_meaningful_tokens(clean_q))[:6]
+                if tokens:
+                    conds = " OR ".join("(LOWER(title) LIKE ? OR LOWER(summary) LIKE ? OR LOWER(tags_json) LIKE ?)" for _ in tokens)
+                    params: list[Any] = []
+                    for tok in tokens:
+                        pat = f"%{tok}%"
+                        params.extend([pat, pat, pat])
+                    params.append(max(1, int(limite)))
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT * FROM episodes
+                        WHERE ({conds}) {plain_outcome}
+                        ORDER BY created_at DESC
+                        LIMIT ?
+                        """,
+                        tuple(params),
+                    ).fetchall()
+
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item.pop("rank", None)
+            try:
+                item["tags"] = json.loads(item.pop("tags_json", "[]"))
+            except json.JSONDecodeError:
+                item["tags"] = []
+            results.append(item)
+        return results
+
+    def obtener_pendientes_inminentes(self, hours: int = 2, max_tasks: int = 3) -> list[str]:
+        """Devuelve un resumen compacto (<=4 líneas) de recordatorios inminentes y tareas de alta prioridad."""
+        now_dt = datetime.now(timezone.utc)
+        until_iso = (now_dt + timedelta(hours=max(1, int(hours)))).isoformat()
+        items: list[str] = []
+        with self._lock:
+            rem_rows = self._conn.execute(
+                """
+                SELECT title, due_at FROM reminders
+                WHERE status = 'pending' AND due_at <= ?
+                ORDER BY due_at ASC
+                LIMIT 2
+                """,
+                (until_iso,),
+            ).fetchall()
+            for r in rem_rows:
+                items.append(f"Recordatorio: {r['title']} ({r['due_at']})")
+            task_rows = self._conn.execute(
+                """
+                SELECT title, list_name FROM tasks
+                WHERE status = 'pending' AND priority = 'alta'
+                ORDER BY CASE WHEN due_date = '' THEN 1 ELSE 0 END ASC, due_date ASC, created_at ASC
+                LIMIT ?
+                """,
+                (max(1, int(max_tasks)),),
+            ).fetchall()
+            for t in task_rows:
+                items.append(f"Tarea alta [{t['list_name']}]: {t['title']}")
+        return items[:4]
 
     def listar_episodios(self, limite: int = 30) -> list[dict[str, Any]]:
         with self._lock:

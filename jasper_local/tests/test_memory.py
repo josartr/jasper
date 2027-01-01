@@ -75,6 +75,60 @@ class MemoryTests(unittest.TestCase):
             finally:
                 mem.cerrar()
 
+    def test_v5_long_term_memory_pinned_ttl_dedup_episodes_and_upcoming(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = JasperMemory(Path(tmp) / "v5.db")
+            try:
+                # 1. Pinned facts
+                p = mem.guardar_hecho("Arturo usa Windows 11 con 24 GB RAM", category="perfil", key="pc", pinned=True)
+                self.assertEqual(len(mem.listar_hechos_fijados()), 1)
+                self.assertEqual(mem.listar_hechos_fijados()[0]["id"], p["id"])
+                self.assertTrue(mem.fijar_hecho(p["id"], False))
+                self.assertEqual(len(mem.listar_hechos_fijados()), 0)
+
+                # 2. Expiración TTL
+                past = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+                future = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+                mem.guardar_hecho("Dato temporal expirado viaje madrid", category="agenda", expires_at=past)
+                mem.guardar_hecho("Dato temporal vigente viaje lisboa", category="agenda", expires_at=future)
+                res_exp = mem.buscar_hechos("viaje")
+                contents_exp = " ".join(r["content"] for r in res_exp)
+                self.assertNotIn("madrid", contents_exp.lower())
+                self.assertIn("lisboa", contents_exp.lower())
+
+                # 3. Stopwords no contaminan búsqueda + access_count se incrementa
+                r1 = mem.buscar_hechos("de la que mi lisboa")
+                self.assertEqual(len(r1), 1)
+                self.assertEqual(r1[0]["access_count"], 2)  # tocado en ambas búsquedas
+
+                # 4. Deduplicación / superseded_by en misma categoría sin clave
+                mem.guardar_hecho("Mi servidor local corre llama cpp puerto ocho", category="hardware")
+                newer = mem.guardar_hecho("Mi servidor local corre llama cpp puerto nueve", category="hardware")
+                active_hw = mem.listar_hechos(category="hardware")
+                self.assertEqual(len(active_hw), 1)
+                self.assertEqual(active_hw[0]["id"], newer["id"])
+                all_hw = mem.listar_hechos(category="hardware", include_superseded=True)
+                self.assertEqual(len(all_hw), 2)
+
+                # 5. Episodios indexados con episodes_fts (solo completed)
+                mem.guardar_episodio("s1", "Reparar build Vite esbuild", "Alineado peer dependency esbuild en package.json", outcome="completed", tags=["npm", "vite"])
+                mem.guardar_episodio("s2", "Fallo build Vite", "Error sin resolver", outcome="partial_error", tags=["vite"])
+                eps = mem.buscar_episodios("como arregle el build de Vite")
+                self.assertEqual(len(eps), 1)
+                self.assertIn("esbuild", eps[0]["summary"])
+
+                # 6. Pendientes inminentes (recordatorio <=2h + tarea alta)
+                soon = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+                mem.crear_recordatorio("Llamar técnico", soon)
+                mem.crear_tarea("Pagar luz", list_name="hogar", priority="alta")
+                upcoming = mem.obtener_pendientes_inminentes(hours=2)
+                self.assertTrue(any("Llamar técnico" in u for u in upcoming))
+                self.assertTrue(any("Pagar luz" in u for u in upcoming))
+            finally:
+                mem.cerrar()
+
 
 if __name__ == "__main__":
     unittest.main()

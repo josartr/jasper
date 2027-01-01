@@ -14,7 +14,7 @@ jasper_local/
 │   ├── brain.py                 # Motor agéntico único, warm-up, auto-corrección y episodios automáticos
 │   ├── llm_client.py            # Cliente HTTP stdlib OpenAI-compatible (SSE, tools, visión, <think>)
 │   ├── llama_runtime.py         # LlamaServerManager: autodescubrimiento GGUF/mmproj y ciclo de vida
-│   ├── memory.py                # SQLite WAL (SCHEMA_VERSION=4): sesiones, FTS5, tasks, calendar_events, RAG, auditoría
+│   ├── memory.py                # SQLite WAL (SCHEMA_VERSION=5): facts (decay/pin/TTL/dedup), episodes_fts, tasks, agenda, RAG
 │   ├── policy.py                # PolicyEngine y ConfirmationGate desacoplados
 │   ├── events.py                # EventBus thread-safe (sync + asyncio)
 │   └── logging_utils.py         # Logging estructurado y TurnMetrics
@@ -23,7 +23,7 @@ jasper_local/
 │   ├── workspace_tools.py       # Confinamiento, parcheo, búsqueda, consultar_proyecto (RAG FTS5), Docker sandbox
 │   ├── system_tools.py          # Telemetría multiplataforma, procesos, diagnostico_red, GUI [0..1000]
 │   ├── engineering_tools.py     # Git + comandos con allowlist (shell=False)
-│   ├── memory_tools.py          # Memoria semántica y recordatorios relativos (en_minutos / ISO UTC)
+│   ├── memory_tools.py          # Memoria semántica (fijar/TTL) + episodios y recordatorios relativos
 │   ├── life_tools.py            # Correo IMAP/SMTP, tareas, agenda/.ics y Home Assistant LAN (stdlib)
 │   └── mcp_client.py            # Cliente MCP JSON-RPC 2.0 sobre stdio
 ├── daemon/
@@ -32,7 +32,7 @@ jasper_local/
 │   └── server.py                # Backend unificado FastAPI + WebSocket/SSE (/api/health, /api/llm/models)
 ├── modules/
 │   ├── vision.py                # Captura mss + metadatos + coord_space 0..1000
-│   ├── voice.py                 # faster-whisper + calibración adaptativa + SpeechQueue
+│   ├── voice.py                 # faster-whisper + DSP JARVIS + earcons + wake-word fonético + presencia
 │   └── tools_windows.py         # Capa de compatibilidad
 ├── training/
 │   ├── prompt_format.py         # ChatML + <tools> + render_runtime_config()

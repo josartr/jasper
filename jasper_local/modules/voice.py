@@ -1,6 +1,7 @@
-"""Módulo de voz offline: faster-whisper (STT), VAD adaptativo, wake word opcional y TTS por oración con barge-in."""
+"""Módulo de voz offline: faster-whisper (STT), VAD adaptativo, wake word fonético, DSP estilo JARVIS, earcons y presencia."""
 from __future__ import annotations
 
+import math
 import os
 import queue
 import re
@@ -8,20 +9,37 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import unicodedata
 import uuid
 import wave
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from config import CONFIG
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+(?=[A-ZÁÉÍÓÚÑ0-9\[¡¿\"])")
+_EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+_DEFAULT_WAKE_VARIANTS = ("jasper", "yasper", "hasper", "jaspers", "yaspers")
+
+
+def _strip_accents(text: str) -> str:
+    nfd = unicodedata.normalize("NFD", text or "")
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
 
 
 def clean_text_for_tts(texto: str, max_chars: int = 1600) -> str:
-    """Limpia markdown y bloques de código para una locución natural."""
+    """Limpia markdown, emojis y normaliza unidades/siglas técnicas para locución natural en español."""
     limpio = re.sub(r"```[\s\S]*?```", " Código disponible en consola. ", texto or "")
     limpio = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", limpio)
+    limpio = _EMOJI_RE.sub("", limpio)
+    limpio = re.sub(r"\n\s*[-*•]\s+", ". ", limpio)
+    limpio = re.sub(r"\bJ\.A\.S\.P\.E\.R\.?", "Jasper", limpio)
+    limpio = re.sub(r"(\d+(?:[.,]\d+)?)\s*°\s*C\b", r"\1 grados", limpio)
+    limpio = re.sub(r"(\d+(?:[.,]\d+)?)\s*%", r"\1 por ciento", limpio)
+    limpio = re.sub(r"\b(\d+(?:[.,]\d+)?)\s*GB\b", r"\1 gigabytes", limpio)
+    limpio = re.sub(r"\b(\d+(?:[.,]\d+)?)\s*MB\b", r"\1 megabytes", limpio)
+    limpio = re.sub(r"\b(\d+(?:[.,]\d+)?)\s*ms\b", r"\1 milisegundos", limpio)
     limpio = re.sub(r"[#*_`>\[\]]", "", limpio)
     limpio = re.sub(r"\s+", " ", limpio).strip()
     return limpio[:max_chars]
@@ -36,7 +54,6 @@ def split_complete_sentences(buffer: str) -> tuple[list[str], str]:
         return [], ""
     parts = _SENTENCE_SPLIT_RE.split(buffer)
     if len(parts) <= 1:
-        # Cortar si el fragmento supera 180 caracteres en una coma o punto y coma
         if len(buffer) >= 180:
             cut = max(buffer.rfind(", "), buffer.rfind("; "))
             if cut > 40:
@@ -46,12 +63,231 @@ def split_complete_sentences(buffer: str) -> tuple[list[str], str]:
     return ready, parts[-1]
 
 
-class SpeechQueue:
-    """Cola de síntesis TTS en hilo dedicado con soporte de interrupción (barge-in)."""
+def process_jarvis_audio(
+    samples: Any,
+    sample_rate: int,
+    profile: str = "jarvis",
+) -> Any:
+    """
+    Cadena ligera de postprocesado DSP (compatible con numpy.ndarray o list[float]):
+      - `natural`: filtro DC high-pass + normalización pico + fade anti-click.
+      - `crisp`: high-pass (~85 Hz) + realce sutil de presencia vocal + limitador tanh.
+      - `jarvis`: `crisp` + micro-resonancia espacial sutil (14 ms, mezcla 0.07) + fade suave.
+    """
+    prof = (profile or "jarvis").strip().lower()
+    if prof not in {"jarvis", "natural", "crisp"}:
+        prof = "jarvis"
 
-    def __init__(self, piper_bin: str = "piper", piper_voice_model: str = "") -> None:
+    is_list = isinstance(samples, (list, tuple))
+    if is_list:
+        data = [float(x) for x in samples]
+        n = len(data)
+    else:
+        data = [float(x) for x in samples]
+        n = len(data)
+    if n == 0 or sample_rate <= 0:
+        return samples
+
+    # 1) High-pass 1er orden (~85 Hz en jarvis/crisp, ~40 Hz en natural) para eliminar rumble/DC
+    cutoff = 40.0 if prof == "natural" else 85.0
+    rc = 1.0 / (2.0 * math.pi * cutoff)
+    dt = 1.0 / float(sample_rate)
+    alpha = rc / (rc + dt)
+    hp = [0.0] * n
+    prev_x = data[0]
+    prev_y = 0.0
+    hp[0] = 0.0
+    for i in range(1, n):
+        x = data[i]
+        y = alpha * (prev_y + x - prev_x)
+        hp[i] = y
+        prev_x = x
+        prev_y = y
+
+    out = hp
+
+    # 2) Realce sutil de presencia vocal (énfasis ligero en transientes/medios-altos)
+    if prof in {"crisp", "jarvis"}:
+        boost = 0.16 if prof == "crisp" else 0.14
+        emph = [0.0] * n
+        emph[0] = out[0]
+        for i in range(1, n):
+            emph[i] = out[i] + boost * (out[i] - out[i - 1])
+        out = emph
+
+    # 3) Micro-resonancia espacial sutil (14 ms delay, wet 0.07) para presencia tipo cabina JARVIS
+    if prof == "jarvis":
+        delay_samples = max(1, int(sample_rate * 0.014))
+        wet = 0.07
+        rev = list(out)
+        for i in range(delay_samples, n):
+            rev[i] = out[i] + wet * out[i - delay_samples]
+        out = rev
+
+    # 4) Compresión/limitador suave y normalización pico segura
+    peak = max((abs(x) for x in out), default=0.0)
+    if peak > 1e-6:
+        if prof == "natural":
+            gain = min(1.5, 0.92 / peak)
+            out = [max(-0.92, min(0.92, x * gain)) for x in out]
+        else:
+            drive = 1.35 if prof == "jarvis" else 1.25
+            norm_scale = 0.92 / max(peak, 1e-6)
+            out = [math.tanh(x * norm_scale * drive) / math.tanh(drive) * 0.92 for x in out]
+            out = [max(-0.95, min(0.95, x)) for x in out]
+
+    # 5) Fade-in / fade-out corto anti-click
+    fade_ms = 0.008 if prof == "jarvis" else 0.006
+    fade_n = min(n // 2, max(1, int(sample_rate * fade_ms)))
+    for i in range(fade_n):
+        w = i / float(fade_n)
+        out[i] *= w
+        out[n - 1 - i] *= w
+
+    if is_list:
+        return out
+    try:
+        import numpy as np  # type: ignore
+
+        return np.asarray(out, dtype=np.float32)
+    except ImportError:
+        return out
+
+
+def synthesize_earcon(kind: str, sample_rate: int = 22050) -> list[float]:
+    """Sintetiza tonos breves con envolvente ADSR suave (sin archivos WAV externos)."""
+    spec_map: dict[str, list[tuple[float, float, float]]] = {
+        "startup": [(520.0, 0.075, 0.22), (780.0, 0.095, 0.24)],
+        "wake": [(660.0, 0.045, 0.20), (880.0, 0.055, 0.22)],
+        "alert": [(580.0, 0.070, 0.24), (0.0, 0.035, 0.0), (580.0, 0.080, 0.24)],
+        "confirm": [(440.0, 0.085, 0.22), (370.0, 0.095, 0.22)],
+    }
+    notes = spec_map.get((kind or "wake").strip().lower(), spec_map["wake"])
+    samples: list[float] = []
+    for freq, dur, amp in notes:
+        count = max(1, int(sample_rate * dur))
+        if freq <= 0.0 or amp <= 0.0:
+            samples.extend([0.0] * count)
+            continue
+        attack = max(1, int(count * 0.14))
+        release = max(1, int(count * 0.28))
+        for i in range(count):
+            t = i / float(sample_rate)
+            env = 1.0
+            if i < attack:
+                env = i / float(attack)
+            elif i >= count - release:
+                env = (count - 1 - i) / float(max(1, release))
+            samples.append(amp * env * math.sin(2.0 * math.pi * freq * t))
+    return samples
+
+
+def match_wake_word(transcript: str, wake_word: str = "jasper") -> tuple[bool, str]:
+    """Detecta la palabra de activación tolerando variaciones fonéticas de Whisper en español."""
+    raw = (transcript or "").strip()
+    if not raw:
+        return False, ""
+    norm = _strip_accents(raw).lower()
+    target = _strip_accents(wake_word or "jasper").lower().strip()
+    candidates = list(_DEFAULT_WAKE_VARIANTS) if target == "jasper" else [target]
+    if target not in candidates:
+        candidates.insert(0, target)
+
+    for cand in candidates:
+        m = re.search(rf"\b{re.escape(cand)}\b", norm)
+        if m:
+            resto = raw[m.end() :].lstrip(" ,.:;!?-—")
+            return True, resto
+    return False, ""
+
+
+def is_quiet_hours(quiet_spec: str, now: datetime | None = None) -> bool:
+    """Evalúa si la hora local actual cae dentro del rango silencioso `HH-HH` (ej. `23-07`)."""
+    spec = (quiet_spec or "").strip()
+    if not spec or "-" not in spec:
+        return False
+    parts = spec.split("-", 1)
+    try:
+        start_h = int(parts[0].strip())
+        end_h = int(parts[1].strip())
+    except ValueError:
+        return False
+    if not (0 <= start_h <= 23 and 0 <= end_h <= 23):
+        return False
+    local_dt = now.astimezone() if (now is not None and now.tzinfo is not None) else (
+        now.replace(tzinfo=timezone.utc).astimezone() if now is not None else datetime.now().astimezone()
+    )
+    h = local_dt.hour
+    if start_h == end_h:
+        return False
+    if start_h < end_h:
+        return start_h <= h < end_h
+    return h >= start_h or h < end_h
+
+
+def build_presence_greeting(
+    memory: Any,
+    now: datetime | None = None,
+    user_name: str = "Arturo",
+) -> str:
+    """Genera un saludo contextual breve y funcional basado en la hora y el estado real en SQLite."""
+    local_dt = now.astimezone() if (now is not None and now.tzinfo is not None) else (
+        now.replace(tzinfo=timezone.utc).astimezone() if now is not None else datetime.now().astimezone()
+    )
+    hour = local_dt.hour
+    if 5 <= hour < 12:
+        saludo = "Buenos días"
+    elif 12 <= hour < 20:
+        saludo = "Buenas tardes"
+    else:
+        saludo = "Buenas noches"
+
+    notes: list[str] = []
+    if memory is not None:
+        try:
+            day_start = local_dt.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+            day_end = local_dt.replace(hour=23, minute=59, second=59, microsecond=0).astimezone(timezone.utc)
+            ev_count = len(memory.listar_eventos(start_iso=day_start.isoformat(), end_iso=day_end.isoformat()))
+            if ev_count:
+                notes.append(f"{ev_count} evento{'s' if ev_count != 1 else ''} hoy")
+        except Exception:
+            pass
+        try:
+            high_tasks = len(memory.listar_tareas(status="pending", priority="alta", limite=20))
+            if high_tasks:
+                notes.append(
+                    f"{high_tasks} tarea{'s' if high_tasks != 1 else ''} prioritaria{'s' if high_tasks != 1 else ''} pendiente{'s' if high_tasks != 1 else ''}"
+                )
+        except Exception:
+            pass
+        try:
+            alert_count = len(memory.listar_alertas(only_unacked=True, limite=10))
+            if alert_count:
+                notes.append(f"{alert_count} alerta{'s' if alert_count != 1 else ''} activa{'s' if alert_count != 1 else ''}")
+        except Exception:
+            pass
+
+    if notes:
+        return f"En línea. {saludo}, {user_name}. {', '.join(notes)}."
+    return f"En línea. {saludo}, {user_name}. Sistemas nominales."
+
+
+class SpeechQueue:
+    """Cola de síntesis TTS en hilo dedicado con DSP estilo JARVIS, earcons e interrupción (barge-in)."""
+
+    def __init__(
+        self,
+        piper_bin: str = "piper",
+        piper_voice_model: str = "",
+        postprocess: bool = True,
+        voice_profile: str = "jarvis",
+        earcons: bool = True,
+    ) -> None:
         self._piper_bin = piper_bin.strip()
         self._piper_voice_model = piper_voice_model.strip()
+        self._postprocess = bool(postprocess)
+        self._voice_profile = (voice_profile or "jarvis").strip().lower()
+        self._earcons = bool(earcons)
         self._piper_ok = self._check_piper()
         self._pyttsx3_engine: Any = None
         self._queue: queue.Queue[str | None] = queue.Queue()
@@ -87,6 +323,20 @@ class SpeechQueue:
     @property
     def is_speaking(self) -> bool:
         return self._speaking_event.is_set()
+
+    def play_earcon(self, kind: str) -> None:
+        if not self._earcons:
+            return
+        try:
+            import numpy as np  # type: ignore
+            import sounddevice as sd  # type: ignore
+
+            sr = 22050
+            samples = np.asarray(synthesize_earcon(kind, sample_rate=sr), dtype=np.float32)
+            sd.play(samples, sr)
+            sd.wait()
+        except Exception:
+            pass
 
     def enqueue(self, text: str) -> None:
         cleaned = clean_text_for_tts(text)
@@ -160,6 +410,8 @@ class SpeechQueue:
                         sr = wf.getframerate()
                         frames = wf.readframes(wf.getnframes())
                     muestras = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+                    if self._postprocess:
+                        muestras = process_jarvis_audio(muestras, sr, profile=self._voice_profile)
                     sd.play(muestras, sr)
                     sd.wait()
                     return
@@ -193,7 +445,7 @@ class SpeechQueue:
 
 
 class VoiceInterface:
-    """Gestiona captura de audio adaptativa, wake word opcional, Whisper STT y SpeechQueue TTS."""
+    """Gestiona captura de audio adaptativa, wake word fonético, Whisper STT y SpeechQueue TTS con DSP."""
 
     def __init__(self) -> None:
         self._whisper: Any = None
@@ -201,6 +453,9 @@ class VoiceInterface:
         self._tts = SpeechQueue(
             piper_bin=CONFIG.piper_bin,
             piper_voice_model=CONFIG.piper_voice_model,
+            postprocess=CONFIG.voice_postprocess,
+            voice_profile=CONFIG.voice_profile,
+            earcons=CONFIG.voice_earcons,
         )
 
     def _ensure_whisper(self) -> Any:
@@ -296,12 +551,14 @@ class VoiceInterface:
             frase = self.escuchar(duracion_max_seg=5, silencio_fin_seg=0.9)
             if not frase:
                 continue
-            low = frase.lower()
-            idx = low.find(objetivo)
-            if idx != -1:
+            matched, resto = match_wake_word(frase, objetivo)
+            if matched:
                 self.interrumpir()
-                resto = frase[idx + len(objetivo) :].lstrip(" ,.:;!?")
+                self.play_earcon("wake")
                 return resto
+
+    def play_earcon(self, kind: str) -> None:
+        self._tts.play_earcon(kind)
 
     def hablar(self, texto: str, blocking: bool = True) -> None:
         self._tts.enqueue(texto)

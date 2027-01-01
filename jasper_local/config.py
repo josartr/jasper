@@ -192,7 +192,23 @@ class JasperConfig(BaseModel):
     home_assistant_token: str = Field(default="")
     home_confirm_all: bool = Field(default=False)
 
+    # Postprocesado de voz DSP y presencia contextual
+    voice_postprocess: bool = Field(default=True)
+    voice_profile: str = Field(default="jarvis")
+    voice_earcons: bool = Field(default=True)
+    presence_enabled: bool = Field(default=True)
+    presence_speak_alerts: bool = Field(default=True)
+    presence_quiet_hours: str = Field(default="23-07")
+
     model_config = {"frozen": True}
+
+    @field_validator("voice_profile")
+    @classmethod
+    def _validate_voice_profile(cls, value: str) -> str:
+        cleaned = (value or "jarvis").strip().lower()
+        if cleaned not in {"jarvis", "natural", "crisp"}:
+            raise ValueError('JASPER_VOICE_PROFILE debe ser "jarvis", "natural" o "crisp".')
+        return cleaned
 
     @field_validator("home_assistant_url")
     @classmethod
@@ -330,6 +346,12 @@ def load_config() -> JasperConfig:
         home_assistant_url=os.getenv("JASPER_HOME_ASSISTANT_URL", "").strip(),
         home_assistant_token=os.getenv("JASPER_HOME_ASSISTANT_TOKEN", "").strip(),
         home_confirm_all=_env_bool("JASPER_HOME_CONFIRM_ALL", False),
+        voice_postprocess=_env_bool("JASPER_VOICE_POSTPROCESS", True),
+        voice_profile=os.getenv("JASPER_VOICE_PROFILE", "jarvis").strip().lower() or "jarvis",
+        voice_earcons=_env_bool("JASPER_VOICE_EARCONS", True),
+        presence_enabled=_env_bool("JASPER_PRESENCE_ENABLED", True),
+        presence_speak_alerts=_env_bool("JASPER_PRESENCE_SPEAK_ALERTS", True),
+        presence_quiet_hours=os.getenv("JASPER_PRESENCE_QUIET_HOURS", "23-07").strip(),
     )
     cfg.ensure_directories()
     return cfg
@@ -399,26 +421,29 @@ def _format_runtime_context(
     return "\n".join(lines)
 
 
-def build_system_prompt(
-    memory_facts: list[dict[str, Any]] | None = None,
-    session_summary: str = "",
-    proactive_alerts: list[dict[str, Any]] | None = None,
-    voice_mode: bool = False,
-    include_runtime_context: bool = True,
+def build_turn_context_block(
+    *,
     workspace_dir: Path | None = None,
     now: datetime | None = None,
+    memory_facts: list[dict[str, Any]] | None = None,
+    episodes: list[dict[str, Any]] | None = None,
+    session_summary: str = "",
+    proactive_alerts: list[dict[str, Any]] | None = None,
+    upcoming_items: list[str] | None = None,
+    voice_mode: bool = False,
+    include_runtime_context: bool = True,
 ) -> str:
-    """Construye el prompt de sistema enriquecido con contexto dinámico de memoria y alertas."""
-    parts = [SYSTEM_PROMPT]
+    """Construye el bloque dinámico del turno (reloj, memoria recuperada, episodios, alertas)."""
+    parts: list[str] = []
 
     if include_runtime_context:
-        parts.append(_format_runtime_context(workspace_dir=workspace_dir, now=now))
+        parts.append(_format_runtime_context(workspace_dir=workspace_dir, now=now).lstrip("\n"))
 
     if session_summary.strip():
-        parts.append(f"\n## RESUMEN DE SESIÓN PREVIA\n{session_summary.strip()}")
+        parts.append(f"## RESUMEN DE SESIÓN PREVIA\n{session_summary.strip()}")
 
     if memory_facts:
-        lines = ["\n## MEMORIA PERSISTENTE RELEVANTE"]
+        lines = ["## MEMORIA PERSISTENTE RELEVANTE"]
         for fact in memory_facts[:8]:
             cat = fact.get("category", "general")
             key = fact.get("key", "")
@@ -427,8 +452,22 @@ def build_system_prompt(
             lines.append(f"- {prefix} {content}")
         parts.append("\n".join(lines))
 
+    if episodes:
+        lines = ["## EPISODIOS PREVIOS RELEVANTES"]
+        for ep in episodes[:3]:
+            title = str(ep.get("title") or "").strip()
+            summary = str(ep.get("summary") or "").strip()[:180]
+            lines.append(f"- {title}: {summary}")
+        parts.append("\n".join(lines))
+
+    if upcoming_items:
+        lines = ["## PRÓXIMOS PENDIENTES"]
+        for item in upcoming_items[:4]:
+            lines.append(f"- {item}")
+        parts.append("\n".join(lines))
+
     if proactive_alerts:
-        lines = ["\n## ALERTAS PROACTIVAS ACTIVAS"]
+        lines = ["## ALERTAS PROACTIVAS ACTIVAS"]
         for alert in proactive_alerts[:5]:
             sev = str(alert.get("severity", "info")).upper()
             msg = alert.get("message", "")
@@ -437,9 +476,51 @@ def build_system_prompt(
 
     if voice_mode:
         parts.append(
-            "\n## MODO VOZ ACTIVO\n"
+            "## MODO VOZ ACTIVO\n"
             "Responde en 1 a 3 frases directas, sin markdown pesado ni bloques largos de código, "
             "listas para síntesis TTS natural."
         )
+
+    return "\n\n".join(parts)
+
+
+def build_system_prompt(
+    memory_facts: list[dict[str, Any]] | None = None,
+    session_summary: str = "",
+    proactive_alerts: list[dict[str, Any]] | None = None,
+    voice_mode: bool = False,
+    include_runtime_context: bool = True,
+    workspace_dir: Path | None = None,
+    now: datetime | None = None,
+    pinned_facts: list[dict[str, Any]] | None = None,
+    episodes: list[dict[str, Any]] | None = None,
+    upcoming_items: list[str] | None = None,
+) -> str:
+    """Construye el prompt de sistema enriquecido con perfil fijado y contexto dinámico."""
+    parts = [SYSTEM_PROMPT]
+
+    if pinned_facts:
+        lines = ["\n## PERFIL NÚCLEO (MEMORIA FIJADA)"]
+        for fact in pinned_facts[:5]:
+            cat = fact.get("category", "perfil")
+            key = fact.get("key", "")
+            content = fact.get("content", "")
+            prefix = f"[{cat}:{key}]" if key else f"[{cat}]"
+            lines.append(f"- {prefix} {content}")
+        parts.append("\n".join(lines))
+
+    dyn_block = build_turn_context_block(
+        workspace_dir=workspace_dir,
+        now=now,
+        memory_facts=memory_facts,
+        episodes=episodes,
+        session_summary=session_summary,
+        proactive_alerts=proactive_alerts,
+        upcoming_items=upcoming_items,
+        voice_mode=voice_mode,
+        include_runtime_context=include_runtime_context,
+    )
+    if dyn_block:
+        parts.append("\n" + dyn_block)
 
     return "\n".join(parts)
