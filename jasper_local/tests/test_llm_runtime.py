@@ -139,6 +139,23 @@ class LLMRuntimeTests(unittest.TestCase):
             self.assertIn("20", cmd)
             self.assertIn("--threads", cmd)
             self.assertIn("6", cmd)
+            self.assertIn("--threads-batch", cmd)
+            self.assertIn("--cache-reuse", cmd)
+            self.assertIn("256", cmd)
+
+            cfg_auto = JasperConfig(
+                models_dir=models,
+                llm_url="http://127.0.0.1:8080",
+                num_ctx=8192,
+                llm_threads=0,
+            )
+            mgr_auto = LlamaServerManager(cfg_auto, base_dir=Path(tmp))
+            cmd_auto = mgr_auto.build_command(Path(tmp) / "llama-server", model_path, mmproj_path=mmproj_path)
+            t_gen = int(cmd_auto[cmd_auto.index("--threads") + 1])
+            t_batch = int(cmd_auto[cmd_auto.index("--threads-batch") + 1])
+            self.assertGreater(t_gen, 0)
+            self.assertLessEqual(t_gen, t_batch)
+            self.assertIn("--cache-reuse", cmd_auto)
 
     def test_find_compatible_release_and_cudart_selection(self) -> None:
         from setup_runtime import _find_compatible_release, _select_cudart_asset

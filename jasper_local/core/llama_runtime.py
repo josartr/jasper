@@ -81,13 +81,33 @@ def find_llama_server_bin(configured_bin: str, base_dir: Path) -> Path | None:
     return None
 
 
+def _detect_cpu_threads(configured_threads: int) -> tuple[int, int]:
+    """Devuelve (threads_gen, threads_batch) evitando thrashing SMT/Hyper-Threading en CPU."""
+    if configured_threads > 0:
+        return configured_threads, configured_threads
+    logical = os.cpu_count() or 4
+    physical = 0
+    try:
+        import psutil  # type: ignore
+
+        physical = int(psutil.cpu_count(logical=False) or 0)
+    except Exception:
+        physical = 0
+    if physical <= 0:
+        physical = max(1, logical // 2)
+    batch = max(physical, logical - 1)
+    return physical, batch
+
+
 class LlamaServerManager:
     """Arranca, supervisa y detiene limpiamente un proceso local de `llama-server`."""
 
     def __init__(self, config: Any, base_dir: Path | None = None) -> None:
         self.config = config
         self.base_dir = Path(base_dir or Path(__file__).resolve().parents[1]).resolve()
+        self.log_path = self.base_dir / "core" / "llama_server.log"
         self._proc: subprocess.Popen[bytes] | None = None
+        self._log_handle: Any = None
         self._started_by_us = False
         self._last_error = ""
         atexit.register(self.stop)
@@ -114,7 +134,7 @@ class LlamaServerManager:
     ) -> list[str]:
         host, port = self._parse_host_port()
         cfg_threads = int(getattr(self.config, "llm_threads", 0) or 0)
-        threads = cfg_threads if cfg_threads > 0 else max(1, (os.cpu_count() or 4) - 1)
+        threads, batch_threads = _detect_cpu_threads(cfg_threads)
         cmd = [
             str(bin_path),
             "--model", str(model_path),
@@ -124,6 +144,8 @@ class LlamaServerManager:
             "--alias", str(getattr(self.config, "model", "jasper-qwen3-vl")),
             "--jinja",
             "--threads", str(threads),
+            "--threads-batch", str(batch_threads),
+            "--cache-reuse", "256",
         ]
         if mmproj_path is not None:
             cmd.extend(["--mmproj", str(mmproj_path)])
@@ -131,6 +153,23 @@ class LlamaServerManager:
         if gpu_layers != 0:
             cmd.extend(["--n-gpu-layers", str(gpu_layers)])
         return cmd
+
+    def _read_log_tail(self, max_chars: int = 400) -> str:
+        try:
+            if self.log_path.is_file():
+                text = self.log_path.read_text(encoding="utf-8", errors="replace").strip()
+                return text[-max_chars:] if len(text) > max_chars else text
+        except Exception:
+            pass
+        return ""
+
+    def _close_log(self) -> None:
+        if self._log_handle is not None:
+            try:
+                self._log_handle.close()
+            except Exception:
+                pass
+            self._log_handle = None
 
     def is_endpoint_reachable(self, timeout: float = 1.5) -> bool:
         base_url = str(getattr(self.config, "llm_url", "http://127.0.0.1:8080")).rstrip("/")
@@ -186,15 +225,19 @@ class LlamaServerManager:
 
         cmd = self.build_command(bin_path, model_path, mmproj_path=mmproj_path)
         try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._close_log()
+            self._log_handle = self.log_path.open("wb")
             self._proc = subprocess.Popen(
                 cmd,
                 cwd=str(bin_path.parent),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=self._log_handle,
+                stderr=subprocess.STDOUT,
                 shell=False,
             )
             self._started_by_us = True
         except Exception as exc:
+            self._close_log()
             msg = f"No se pudo iniciar llama-server: {exc}"
             self._last_error = msg
             return False, msg
@@ -202,7 +245,10 @@ class LlamaServerManager:
         deadline = time.monotonic() + max(5.0, float(wait_timeout_sec))
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
-                msg = f"llama-server terminó inesperadamente (exit code {self._proc.returncode})."
+                tail = self._read_log_tail(400)
+                detail = f" Detalle: {tail}" if tail else ""
+                msg = f"llama-server terminó inesperadamente (exit code {self._proc.returncode}).{detail}"
+                self._close_log()
                 self._last_error = msg
                 return False, msg
             if self.is_endpoint_reachable(timeout=1.5):
@@ -213,24 +259,26 @@ class LlamaServerManager:
 
         msg = (
             f"llama-server no respondió en {wait_timeout_sec:.0f}s "
-            f"en {self.config.llm_url} mientras cargaba {model_path.name}."
+            f"en {self.config.llm_url} mientras cargaba {model_path.name}. "
+            f"Revisa {self.log_path}."
         )
         self._last_error = msg
         return False, msg
 
     def stop(self) -> None:
         if not self._started_by_us or self._proc is None:
+            self._close_log()
             return
         proc = self._proc
         self._proc = None
         self._started_by_us = False
-        if proc.poll() is not None:
-            return
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except Exception:
+        if proc.poll() is None:
             try:
-                proc.kill()
+                proc.terminate()
+                proc.wait(timeout=5)
             except Exception:
-                pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self._close_log()

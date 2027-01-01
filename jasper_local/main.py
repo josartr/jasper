@@ -131,16 +131,23 @@ def _run_interactive(args: argparse.Namespace) -> int:
     daemon.start()
     think_activo = CONFIG.think_by_default
     greeting = build_presence_greeting(memory) if CONFIG.presence_enabled else "En línea. Sistemas operativos."
+    tip_voz = (
+        "Tip: escribe /voz o /handsfree para hablar por micrófono.\n"
+        if modo_actual == "texto"
+        else ""
+    )
     print(
         f"{greeting}\n"
         f"Modelo: {args.modelo} | Modo: {modo_actual} | Sesión: {args.sesion} | "
         f"Tools: {len(registry.names())} ({CONFIG.tool_selection_mode}, MCP: {mcp_count}) | "
         f"Think: {'on' if think_activo else 'off'} | Voz DSP: {CONFIG.voice_profile}\n"
         "Comandos: /voz, /handsfree, /texto, /profundo, /estado, /memoria, /fijar <texto>, /presencia, /recordatorios, /tools, /limpiar, salir\n"
+        f"{tip_voz}"
     )
 
     if modo_actual in {"voz", "handsfree"}:
         voice = VoiceInterface()
+        print(f"Voz activa: motor={voice._tts.active_engine} | perfil={CONFIG.voice_profile}")
         voice.play_earcon("startup")
         voice.hablar(greeting)
 
@@ -281,7 +288,11 @@ def _run_interactive(args: argparse.Namespace) -> int:
                     continue
 
             # Streaming en consola y síntesis TTS frase por frase en modo voz
-            print("\nJ.A.S.P.E.R.: ", end="", flush=True)
+            waiting_banner = True
+            thinking_shown = False
+            thinking_count = 0
+            received_token = False
+            print("\nJ.A.S.P.E.R.: [procesando...]", end="", flush=True)
             tts_buffer = ""
             effective_think = think_activo if turno_think is None else turno_think
             for event in brain.procesar_turno_stream(
@@ -289,7 +300,20 @@ def _run_interactive(args: argparse.Namespace) -> int:
                 modo_voz=usando_voz,
                 think=effective_think,
             ):
-                if event.type == "token":
+                if event.type == "thinking":
+                    if waiting_banner:
+                        thinking_count += 1
+                        if not thinking_shown:
+                            print("\rJ.A.S.P.E.R.: [pensando...]", end="", flush=True)
+                            thinking_shown = True
+                        elif thinking_count % 15 == 0:
+                            print(".", end="", flush=True)
+                elif event.type == "token":
+                    if waiting_banner:
+                        pad = " " * (20 + (thinking_count // 15))
+                        print(f"\rJ.A.S.P.E.R.: {pad}\rJ.A.S.P.E.R.: ", end="", flush=True)
+                        waiting_banner = False
+                    received_token = True
                     delta = str(event.payload.get("delta") or "")
                     print(delta, end="", flush=True)
                     if usando_voz and voice is not None:
@@ -298,13 +322,29 @@ def _run_interactive(args: argparse.Namespace) -> int:
                         for sentence in ready:
                             voice.hablar_oracion(sentence)
                 elif event.type == "tool_start":
+                    if waiting_banner:
+                        pad = " " * (20 + (thinking_count // 15))
+                        print(f"\rJ.A.S.P.E.R.: {pad}\rJ.A.S.P.E.R.: ", end="", flush=True)
+                        waiting_banner = False
                     print(
                         f"\n  [tool :: {event.payload.get('name')}({event.payload.get('args')})]",
                         flush=True,
                     )
                 elif event.type == "error":
+                    if waiting_banner:
+                        pad = " " * (20 + (thinking_count // 15))
+                        print(f"\rJ.A.S.P.E.R.: {pad}\rJ.A.S.P.E.R.: ", end="", flush=True)
+                        waiting_banner = False
                     print(f"\n{event.payload.get('message')}", flush=True)
                 elif event.type == "done":
+                    if waiting_banner:
+                        pad = " " * (20 + (thinking_count // 15))
+                        print(f"\rJ.A.S.P.E.R.: {pad}\rJ.A.S.P.E.R.: ", end="", flush=True)
+                        waiting_banner = False
+                    if not received_token:
+                        reply = str(event.payload.get("reply") or "").strip()
+                        if reply:
+                            print(reply, end="", flush=True)
                     metrics = event.payload.get("metrics") or {}
                     tps = metrics.get("tokens_per_sec") or 0
                     total_ms = metrics.get("total_ms") or 0
