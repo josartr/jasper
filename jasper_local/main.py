@@ -198,8 +198,10 @@ def _run_interactive(args: argparse.Namespace) -> int:
                     if not entrada:
                         continue
                     turno_think = True
+                    usando_voz = True
                 elif tecla:
                     entrada = tecla
+                    usando_voz = True
                 else:
                     entrada = voice.escuchar().strip()
                     if not entrada:

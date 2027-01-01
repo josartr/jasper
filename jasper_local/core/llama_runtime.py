@@ -95,7 +95,7 @@ def _detect_cpu_threads(configured_threads: int) -> tuple[int, int]:
         physical = 0
     if physical <= 0:
         physical = max(1, logical // 2)
-    batch = max(physical, logical - 1)
+    batch = max(physical, logical if logical <= 4 else logical - 1)
     return physical, batch
 
 
@@ -141,14 +141,16 @@ class LlamaServerManager:
             "--host", host,
             "--port", str(port),
             "--ctx-size", str(getattr(self.config, "num_ctx", 8192)),
+            "--parallel", "1",
             "--alias", str(getattr(self.config, "model", "jasper-qwen3-vl")),
             "--jinja",
             "--threads", str(threads),
             "--threads-batch", str(batch_threads),
-            "--cache-reuse", "256",
         ]
         if mmproj_path is not None:
             cmd.extend(["--mmproj", str(mmproj_path)])
+        else:
+            cmd.extend(["--cache-reuse", "256"])
         gpu_layers = int(getattr(self.config, "n_gpu_layers", 0) or 0)
         if gpu_layers != 0:
             cmd.extend(["--n-gpu-layers", str(gpu_layers)])
