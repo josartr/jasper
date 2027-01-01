@@ -458,6 +458,29 @@ def _format_runtime_context(
     return "\n".join(lines)
 
 
+def format_daily_runtime_context(
+    workspace_dir: Path | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Genera contexto operativo estable por día (sin hora minuto a minuto) para preservar caché KV."""
+    if now is None:
+        local_now = datetime.now().astimezone()
+    elif now.tzinfo is None:
+        local_now = now.replace(tzinfo=timezone.utc)
+    else:
+        local_now = now
+
+    dia_es = _DIAS_SEMANA_ES[local_now.weekday()]
+    lines = [
+        "## CONTEXTO OPERATIVO DEL DÍA",
+        f"- Fecha local: {local_now.strftime('%Y-%m-%d')} ({dia_es})",
+        f"- Sistema operativo: {platform.system()} {platform.release()} ({platform.machine()})",
+    ]
+    if workspace_dir is not None:
+        lines.append(f"- Workspace activo: {workspace_dir}")
+    return "\n".join(lines)
+
+
 def build_turn_context_block(
     *,
     workspace_dir: Path | None = None,
@@ -514,8 +537,8 @@ def build_turn_context_block(
     if voice_mode:
         parts.append(
             "## MODO VOZ ACTIVO\n"
-            "Responde en 1 a 3 frases directas, sin markdown pesado ni bloques largos de código, "
-            "listas para síntesis TTS natural."
+            "Tras ejecutar las herramientas necesarias, responde en 1 a 3 frases directas, "
+            "sin markdown pesado ni bloques largos de código, listas para síntesis TTS natural."
         )
 
     return "\n\n".join(parts)

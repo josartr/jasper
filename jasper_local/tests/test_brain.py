@@ -317,6 +317,37 @@ class BrainTests(unittest.TestCase):
             finally:
                 mem.cerrar()
 
+    def test_voice_turn_keeps_user_prompt_clean_and_skips_proactive_alerts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = JasperConfig(db_path=root / "m.db", workspace_dir=root / "ws")
+            mem = JasperMemory(cfg.db_path)
+            mem.registrar_alerta("disk_high", "warning", "Disco sostenida en 93.4% (umbral 90%).")
+            fake = _FakeLLMClient(
+                [
+                    [StreamChunk(content="Sin eventos registrados.", done=True)],
+                    [StreamChunk(content="En línea.", done=True)],
+                ]
+            )
+            try:
+                brain = JasperBrain(memory=mem, config=cfg, llm_client=fake, session_id="voice_clean")
+                brain.procesar_turno("revisa mi calendario", modo_voz=True)
+                sys_1 = brain.historial[0]["content"]
+                sent_user_1 = [m for m in fake.calls[0]["messages"] if m.get("role") == "user"][-1]["content"]
+
+                self.assertIn("CONTEXTO OPERATIVO DEL DÍA", sys_1)
+                self.assertIn("REGLA DE EJECUCIÓN REAL", sys_1)
+                self.assertTrue(sent_user_1.startswith("revisa mi calendario"))
+                self.assertNotIn("[MODO VOZ:", sent_user_1)
+                self.assertNotIn("ALERTAS PROACTIVAS ACTIVAS", sent_user_1)
+                self.assertNotIn("93.4%", sent_user_1)
+
+                brain.procesar_turno("como estas", modo_voz=True)
+                sys_2 = brain.historial[0]["content"]
+                self.assertEqual(sys_1, sys_2)
+            finally:
+                mem.cerrar()
+
 
 if __name__ == "__main__":
     unittest.main()

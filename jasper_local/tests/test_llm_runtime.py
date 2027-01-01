@@ -88,6 +88,25 @@ class LLMRuntimeTests(unittest.TestCase):
         self.assertEqual(resp.tool_calls[0]["id"], "call_42")
         self.assertEqual(resp.tool_calls[0]["function"]["name"], "estado_sistema")
         self.assertEqual(resp.tool_calls[0]["function"]["arguments"], {"a": 1})
+        self.assertEqual(resp.prompt_eval_count, 120)
+        self.assertEqual(resp.eval_count, 18)
+
+    def test_sse_chat_stream_timings_fallback(self) -> None:
+        sse_lines = [
+            b'data: {"choices":[{"delta":{"content":"Hola."},"finish_reason":null}]}\n\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"prompt_n":88,"predicted_n":14}}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+        cli = LLMClient(base_url="http://127.0.0.1:8080", max_retries=0)
+        with mock.patch.object(cli, "_open_json", return_value=_FakeHTTPResponse(sse_lines)):
+            resp = cli.chat(
+                model="jasper-qwen3-vl",
+                messages=[{"role": "user", "content": "Hola"}],
+                think=False,
+            )
+        self.assertEqual(resp.content, "Hola.")
+        self.assertEqual(resp.prompt_eval_count, 88)
+        self.assertEqual(resp.eval_count, 14)
 
     def test_parse_xml_tool_calls_fallback(self) -> None:
         raw = 'Revisando.\n<tool_call>\n{"name": "estado_sistema", "arguments": {"corto": true}}\n</tool_call>'

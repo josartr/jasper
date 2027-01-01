@@ -10,7 +10,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
-from config import CONFIG, JasperConfig, SYSTEM_PROMPT, build_system_prompt, build_turn_context_block
+from config import (
+    CONFIG,
+    JasperConfig,
+    SYSTEM_PROMPT,
+    build_system_prompt,
+    build_turn_context_block,
+    format_daily_runtime_context,
+)
 from core.events import AgentEvent, EventBus
 from core.logging_utils import TurnMetrics, get_logger
 from core.memory import JasperMemory
@@ -247,16 +254,25 @@ class JasperBrain:
         return _do_warmup()
 
     def _build_static_system_prompt(self) -> str:
-        """Prompt de sistema estable (solo SYSTEM_PROMPT + hechos fijados) para preservar caché KV en llama-server."""
+        """Prompt de sistema estable (SYSTEM_PROMPT + hechos fijados + contexto diario + regla de ejecución real) para preservar caché KV."""
         pinned = (
             self.memory.listar_hechos_fijados(limite=5)
             if hasattr(self.memory, "listar_hechos_fijados")
             else []
         )
-        return build_system_prompt(
+        base = build_system_prompt(
             pinned_facts=pinned,
             include_runtime_context=False,
         )
+        daily_ctx = format_daily_runtime_context(workspace_dir=self.config.workspace_dir)
+        execution_rule = (
+            "## REGLA DE EJECUCIÓN REAL\n"
+            "- Si la consulta requiere estado actual del sistema, correo, agenda/calendario, tareas, archivos o domótica, "
+            "emite directamente el `tool_call` correspondiente en lugar de narrar en texto que lo vas a invocar "
+            "(nunca escribas 'Procediendo a invocar...' ni 'En revisión vía IMAP...').\n"
+            "- Nunca inventes métricas de CPU/RAM/disco ni afirmes que no hay eventos sin haber ejecutado la herramienta en este turno."
+        )
+        return f"{base}\n\n{daily_ctx}\n\n{execution_rule}"
 
     def _build_ephemeral_turn_context(self, user_query: str, voice_mode: bool) -> str:
         """Construye el bloque efímero del turno sin invalidar la caché KV del mensaje #0."""
@@ -288,16 +304,15 @@ class JasperBrain:
         )
         session = self.memory.obtener_sesion(self.session_id) or {}
         summary = str(session.get("summary") or "")
-        alerts = self.memory.listar_alertas(only_unacked=True, limite=3)
         return build_turn_context_block(
             workspace_dir=self.config.workspace_dir,
             memory_facts=relevant_facts,
             episodes=episodes,
             session_summary=summary,
-            proactive_alerts=alerts,
+            proactive_alerts=[],
             upcoming_items=upcoming,
             voice_mode=voice_mode,
-            include_runtime_context=True,
+            include_runtime_context=False,
         )
 
     def _refresh_system_prompt(self, user_query: str = "", voice_mode: bool = False) -> None:
@@ -427,11 +442,7 @@ class JasperBrain:
 
         self._refresh_system_prompt(entrada_usuario, modo_voz)
 
-        contenido_usuario = (
-            f"[MODO VOZ: prioriza brevedad directa para TTS] {entrada_usuario}"
-            if modo_voz
-            else entrada_usuario
-        )
+        contenido_usuario = entrada_usuario
         user_msg: dict[str, Any] = {"role": "user", "content": contenido_usuario}
         if image_base64:
             user_msg["images"] = [image_base64]
@@ -449,7 +460,8 @@ class JasperBrain:
         # Contexto efímero por turno (no muta self.historial ni invalida caché KV de historial[0])
         ephemeral_ctx = self._build_ephemeral_turn_context(entrada_usuario, modo_voz)
         ephemeral_user_content = (
-            f"[CONTEXTO DEL TURNO — efímero]\n{ephemeral_ctx}\n\n[MENSAJE]\n{contenido_usuario}"
+            f"{contenido_usuario}\n\n[CONTEXTO DEL TURNO — efímero]\n{ephemeral_ctx}\n"
+            "(Solo referencia auxiliar; para datos actuales de sistema, correo, agenda o archivos, invoca la herramienta real.)"
             if ephemeral_ctx
             else contenido_usuario
         )

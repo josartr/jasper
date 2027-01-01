@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import email.message
 import io
 import json
@@ -24,6 +26,7 @@ class _FakeIMAP:
         self.unseen = unseen
         self.logged_in = False
         self.logged_out = False
+        self.appended: list[tuple[str, str, str, bytes]] = []
 
     def login(self, user: str, password: str) -> tuple[str, list[bytes]]:
         self.logged_in = True
@@ -31,6 +34,16 @@ class _FakeIMAP:
 
     def select(self, mailbox: str, readonly: bool = True) -> tuple[str, list[bytes]]:
         return "OK", [str(len(self.messages)).encode("ascii")]
+
+    def list(self) -> tuple[str, list[bytes]]:
+        return "OK", [
+            b'(\\HasNoChildren) "/" "INBOX"',
+            b'(\\HasNoChildren \\Drafts) "/" "[Gmail]/Borradores"',
+        ]
+
+    def append(self, mailbox: str, flags: str, date_time: str, message: bytes) -> tuple[str, list[bytes]]:
+        self.appended.append((mailbox, flags, date_time, message))
+        return "OK", [b"[APPENDUID 1 99]"]
 
     def uid(self, command: str, *args):
         cmd = command.lower()
@@ -382,6 +395,59 @@ class LifeToolsTests(unittest.TestCase):
             self.assertIn("gestionar_tareas", _names("agrega leche a la lista de compras"))
             self.assertIn("gestionar_agenda", _names("¿qué tengo hoy en mi agenda?"))
             self.assertIn("controlar_hogar", _names("enciende la luz del living"))
+
+    def test_email_save_draft_imap(self) -> None:
+        fake_imap = _FakeIMAP({}, unseen=[])
+        reg = ToolRegistry()
+        register_life_tools(reg, imap_factory=lambda h, p: fake_imap)
+        handler = reg.get("gestionar_correo").handler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = JasperConfig(
+                db_path=root / "m.db",
+                workspace_dir=root / "ws",
+                email_imap_host="imap.gmail.com",
+                email_user="arturo@gmail.com",
+                email_password="app-password",
+            )
+            ctx = ToolContext(session_id="draft1", policy=PolicyEngine(), config=cfg)
+
+            missing = handler({"accion": "borrador", "para": "j.torresr@duocuc.cl"}, ctx)
+            self.assertIn("asunto", missing)
+            self.assertEqual(len(fake_imap.appended), 0)
+
+            bad_addr = handler({"accion": "borrador", "para": "no-email", "asunto": "Hola", "cuerpo": "Texto"}, ctx)
+            self.assertIn("válida", bad_addr)
+            self.assertEqual(len(fake_imap.appended), 0)
+
+            saved = json.loads(
+                handler(
+                    {
+                        "accion": "borrador",
+                        "para": "j.torresr@duocuc.cl",
+                        "asunto": "Seguimiento",
+                        "cuerpo": "Hola, adjunto el resumen.",
+                    },
+                    ctx,
+                )
+            )
+            self.assertTrue(saved["borrador_guardado"])
+            self.assertEqual(saved["carpeta"], "[Gmail]/Borradores")
+            self.assertEqual(len(fake_imap.appended), 1)
+            mailbox, flags, _, raw_msg = fake_imap.appended[0]
+            self.assertEqual(mailbox, "[Gmail]/Borradores")
+            self.assertEqual(flags, "\\Draft")
+            self.assertIn(b"To: j.torresr@duocuc.cl", raw_msg)
+            self.assertIn(b"Subject: Seguimiento", raw_msg)
+            self.assertTrue(fake_imap.logged_out)
+
+            full_reg = build_default_registry(root / "ws")
+            smart = {
+                s["function"]["name"]
+                for s in full_reg.select_tools_for_query("crea un borrador para enviar", mode="smart")
+            }
+            self.assertIn("gestionar_correo", smart)
 
 
 if __name__ == "__main__":

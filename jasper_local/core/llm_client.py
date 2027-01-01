@@ -481,7 +481,6 @@ class LLMClient:
         full_visible: list[str] = []
         prompt_tokens = 0
         eval_tokens = 0
-        done_emitted = False
 
         with self._open_json("POST", "/v1/chat/completions", payload=payload) as resp:
             for raw_line in resp:
@@ -508,12 +507,18 @@ class LLMClient:
                     prompt_tokens = int(usage.get("prompt_tokens") or prompt_tokens)
                     eval_tokens = int(usage.get("completion_tokens") or eval_tokens)
 
+                timings = data.get("timings")
+                if isinstance(timings, dict):
+                    if not prompt_tokens and timings.get("prompt_n"):
+                        prompt_tokens = int(timings["prompt_n"])
+                    if not eval_tokens and timings.get("predicted_n"):
+                        eval_tokens = int(timings["predicted_n"])
+
                 choices = data.get("choices") or []
                 if not choices:
                     continue
                 choice = choices[0] or {}
                 delta = choice.get("delta") or choice.get("message") or {}
-                finish_reason = choice.get("finish_reason")
 
                 raw_content = str(delta.get("content") or "")
                 raw_thinking = str(delta.get("reasoning_content") or "")
@@ -541,27 +546,7 @@ class LLMClient:
                 if vis:
                     full_visible.append(vis)
 
-                if finish_reason is not None:
-                    done_emitted = True
-                    flush_vis, flush_think = splitter.flush()
-                    vis += flush_vis
-                    split_think += flush_think
-                    if flush_vis:
-                        full_visible.append(flush_vis)
-                    final_calls = _normalize_accumulated_tool_calls(tool_acc)
-                    if not final_calls:
-                        _, xml_calls = _parse_xml_tool_calls("".join(full_visible))
-                        if xml_calls:
-                            final_calls = xml_calls
-                    yield StreamChunk(
-                        content=vis,
-                        thinking=raw_thinking + split_think,
-                        tool_calls=final_calls,
-                        done=True,
-                        prompt_eval_count=prompt_tokens,
-                        eval_count=eval_tokens,
-                    )
-                elif vis or raw_thinking or split_think:
+                if vis or raw_thinking or split_think:
                     yield StreamChunk(
                         content=vis,
                         thinking=raw_thinking + split_think,
@@ -570,23 +555,22 @@ class LLMClient:
                         eval_count=eval_tokens,
                     )
 
-        if not done_emitted:
-            flush_vis, flush_think = splitter.flush()
-            if flush_vis:
-                full_visible.append(flush_vis)
-            final_calls = _normalize_accumulated_tool_calls(tool_acc)
-            if not final_calls:
-                _, xml_calls = _parse_xml_tool_calls("".join(full_visible))
-                if xml_calls:
-                    final_calls = xml_calls
-            yield StreamChunk(
-                content=flush_vis,
-                thinking=flush_think,
-                tool_calls=final_calls,
-                done=True,
-                prompt_eval_count=prompt_tokens,
-                eval_count=eval_tokens,
-            )
+        flush_vis, flush_think = splitter.flush()
+        if flush_vis:
+            full_visible.append(flush_vis)
+        final_calls = _normalize_accumulated_tool_calls(tool_acc)
+        if not final_calls:
+            _, xml_calls = _parse_xml_tool_calls("".join(full_visible))
+            if xml_calls:
+                final_calls = xml_calls
+        yield StreamChunk(
+            content=flush_vis,
+            thinking=flush_think,
+            tool_calls=final_calls,
+            done=True,
+            prompt_eval_count=prompt_tokens,
+            eval_count=eval_tokens,
+        )
 
     def chat(
         self,

@@ -69,7 +69,8 @@ _TOOL_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         (
             "correo", "correos", "email", "emails", "mail", "mails", "bandeja", "inbox",
             "gmail", "outlook", "factura", "facturas", "boleta", "remitente", "asunto",
-            "envia", "enviar", "leidos", "buzon",
+            "envia", "enviar", "leidos", "buzon", "borrador", "borradores", "draft",
+            "redacta", "redactar",
         ),
         ("gestionar_correo",),
     ),
