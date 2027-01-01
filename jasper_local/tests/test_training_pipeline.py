@@ -260,6 +260,131 @@ class TrainingPipelineTests(unittest.TestCase):
             self.assertTrue(report["options"]["warmup"])
             self.assertEqual(report["options"]["tool_selection"], "smart")
 
+    def test_pii_redactor_preserves_tool_args_paths_and_commands(self) -> None:
+        from training.pii_redactor import redact_conversation, redact_text
+
+        # Evitar falsos positivos en parámetros técnicos y pwd=/ruta
+        self.assertEqual(
+            redact_text("max_tokens=1024 prompt_tokens=200 pwd=/workspace/src"),
+            "max_tokens=1024 prompt_tokens=200 pwd=/workspace/src",
+        )
+        # Seguir redactando secretos reales (API keys, DB_PWD, tokens)
+        red_sec = redact_text("DB_PWD=supersecret123 JASPER_HOME_ASSISTANT_TOKEN=abcdef123456")
+        self.assertNotIn("supersecret123", red_sec)
+        self.assertNotIn("abcdef123456", red_sec)
+
+        msgs = [
+            {"role": "user", "content": r"Abre C:\Users\Arturo\notes.txt y escribe a personal@gmail.com"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "gestionar_archivo",
+                            "arguments": {
+                                "ruta": r"C:\Users\Arturo\Projects\app.py",
+                                "comando": "pwd=/workspace max_tokens=1024",
+                                "secret": "sk-1234567890abcdefghijklmnop",
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "gestionar_correo",
+                            "arguments": {"accion": "enviar", "para": "real.person@gmail.com"},
+                        },
+                    },
+                ],
+            },
+        ]
+        cleaned = redact_conversation(msgs, preserve_example_domains=False)
+        # En prosa del usuario sí redacta ruta personal y correo
+        self.assertIn(r"C:\Users\<USER>", cleaned[0]["content"])
+        self.assertIn("[REDACTED_EMAIL]", cleaned[0]["content"])
+        # En tool_calls.arguments preserva ruta y comando válidos, redacta sk-... y usa email sintético válido
+        args0 = cleaned[1]["tool_calls"][0]["function"]["arguments"]
+        self.assertEqual(args0["ruta"], r"C:\Users\Arturo\Projects\app.py")
+        self.assertEqual(args0["comando"], "pwd=/workspace max_tokens=1024")
+        self.assertNotIn("sk-1234567890", args0["secret"])
+        args1 = cleaned[1]["tool_calls"][1]["function"]["arguments"]
+        self.assertEqual(args1["para"], "contacto@ejemplo.local")
+        self.assertNotIn("[REDACTED_EMAIL]", json.dumps(args1))
+
+        # preserve_example_domains=True conserva dominios de ejemplo del seed
+        seed_msgs = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"type": "function", "function": {"name": "gestionar_correo", "arguments": {"para": "maria@ejemplo.com"}}}
+                ],
+            }
+        ]
+        cleaned_seed = redact_conversation(seed_msgs, preserve_example_domains=True)
+        self.assertEqual(
+            cleaned_seed[0]["tool_calls"][0]["function"]["arguments"]["para"],
+            "maria@ejemplo.com",
+        )
+
+    def test_score_case_voice_persona_and_forbid_tool_calls(self) -> None:
+        voice_case = {"id": "v1", "category": "voice", "max_chars": 180}
+        self.assertTrue(score_case(voice_case, "Sistemas operativos en local. CPU al 18%.", [])["passed"])
+        self.assertFalse(score_case(voice_case, "```bash\nls\n```", [])["passed"])
+        self.assertFalse(score_case(voice_case, "Todo listo ✅", [])["passed"])
+        self.assertFalse(
+            score_case(voice_case, "Uno. Dos. Tres. Cuatro frases.", [])["passed"]
+        )
+
+        persona_case = {"id": "p1", "category": "persona"}
+        self.assertTrue(score_case(persona_case, "En línea. Listo para revisar el repositorio.", [])["passed"])
+        self.assertFalse(score_case(persona_case, "", [])["passed"])
+        self.assertFalse(score_case(persona_case, "Estoy aquí para ayudarte en todo.", [])["passed"])
+        self.assertFalse(score_case(persona_case, "Sistemas activos 🚀", [])["passed"])
+        self.assertFalse(score_case(persona_case, "Listo!! Procediendo!!", [])["passed"])
+
+        clarify_case = {"id": "c1", "category": "clarification", "forbid_tool_calls": True}
+        self.assertTrue(score_case(clarify_case, "Indica la ruta exacta del archivo.", [])["passed"])
+        bad_call = score_case(
+            clarify_case,
+            "Indica la ruta exacta.",
+            [{"function": {"name": "gestionar_archivo", "arguments": {}}}],
+        )
+        self.assertFalse(bad_call["passed"])
+        self.assertFalse(bad_call["checks"]["no_unexpected_tool_call"])
+
+    def test_evaluation_cases_24x3_coverage(self) -> None:
+        from collections import defaultdict
+
+        cases = load_cases(TRAINING_DIR / "evaluation_cases.jsonl")
+        ids = [c["id"] for c in cases]
+        prompts = [c["prompt"].strip().lower() for c in cases]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(len(prompts), len(set(prompts)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = build_default_registry(Path(tmp))
+            valid_tools = set(reg.names())
+            self.assertEqual(len(valid_tools), 24)
+            counts: dict[str, int] = defaultdict(int)
+            kinds: dict[str, set[str]] = defaultdict(set)
+            for c in cases:
+                ref = c.get("tool_ref") or c.get("expected_tool")
+                if ref:
+                    self.assertIn(ref, valid_tools)
+                    counts[ref] += 1
+                    kind = c.get("case_kind") or ("standard" if c.get("expected_tool") else "")
+                    if kind:
+                        kinds[ref].add(kind)
+            for tool in sorted(valid_tools):
+                self.assertGreaterEqual(counts[tool], 3, f"{tool} tiene menos de 3 casos")
+                self.assertTrue(
+                    {"standard", "ambiguous", "edge_or_safety"}.issubset(kinds[tool]),
+                    f"{tool} no cubre los 3 escenarios: {kinds[tool]}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import tempfile
 import time
@@ -32,6 +33,53 @@ from training.dataset_builder import MULETILLAS_PROHIBIDAS
 
 DEFAULT_CASES = TRAINING_DIR / "evaluation_cases.jsonl"
 DEFAULT_OUTPUT = TRAINING_DIR / "evaluation_results.json"
+
+_SERVILE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"estoy aqu[ií] para ayudarte", re.IGNORECASE),
+    re.compile(r"en qu[eé]\s+(?:m[aá]s\s+)?(?:te\s+)?puedo ayudar", re.IGNORECASE),
+    re.compile(r"no dudes en\s+(?:preguntar|pedir|avisar|escribir)", re.IGNORECASE),
+    re.compile(r"espero que\s+(?:esto\s+)?te\s+(?:sea [uú]til|ayude|sirva)", re.IGNORECASE),
+    re.compile(r"si necesitas algo m[aá]s", re.IGNORECASE),
+    re.compile(r"como\s+(?:inteligencia artificial|ia|asistente virtual|modelo de lenguaje)", re.IGNORECASE),
+    re.compile(r"qu[eé]\s+gusto", re.IGNORECASE),
+    re.compile(r"un placer ayudarte", re.IGNORECASE),
+    re.compile(r"encantado de ayudar", re.IGNORECASE),
+    re.compile(r"¡\s*genial\s*!", re.IGNORECASE),
+    re.compile(r"¡\s*excelente pregunta\s*!", re.IGNORECASE),
+)
+_EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+_DIRECT_OPENING_BAD_RE = re.compile(
+    r"^\s*(?:¡?\s*hola\b|buen(?:os|as)\s+(?:d[ií]as|tardes|noches)\s+(?:amigo|usuario)|qu[eé]\s+tal\b|hey\b)",
+    re.IGNORECASE,
+)
+_ABBR_DOT_RE = re.compile(r"\b(?:[A-Za-z]\.){2,}")
+_DECIMAL_DOT_RE = re.compile(r"\d\.\d")
+
+
+def _has_servile_tone(text: str) -> bool:
+    return any(pat.search(text) for pat in _SERVILE_PATTERNS)
+
+
+def _has_heavy_markdown(text: str) -> bool:
+    if "```" in text:
+        return True
+    if re.search(r"(?m)^#{1,6}\s+", text):
+        return True
+    if re.search(r"(?m)^\|.*\|$", text):
+        return True
+    if re.search(r"\[[^\]]+\]\([^)]+\)", text):
+        return True
+    bullet_lines = len(re.findall(r"(?m)^\s*[-*•]\s+", text))
+    return bullet_lines >= 3
+
+
+def _count_sentences(text: str) -> int:
+    cleaned = _ABBR_DOT_RE.sub("ABBR", text.strip())
+    cleaned = _DECIMAL_DOT_RE.sub("NUM", cleaned)
+    if not cleaned:
+        return 0
+    parts = [p.strip() for p in re.split(r"[.!?]+", cleaned) if p.strip()]
+    return max(1, len(parts)) if cleaned else 0
 
 
 def load_cases(path: Path) -> list[dict[str, Any]]:
@@ -57,12 +105,17 @@ def score_case(
     content: str,
     tool_calls: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Evalúa automáticamente un caso devolviendo métricas deterministas."""
-    low = (content or "").lower()
+    """Evalúa automáticamente un caso devolviendo métricas deterministas y de estilo."""
+    stripped = (content or "").strip()
+    low = stripped.lower()
+    cat = str(case.get("category") or "general").strip().lower()
     checks: dict[str, bool] = {}
 
     has_filler = any(m in low for m in MULETILLAS_PROHIBIDAS)
     checks["no_filler"] = not has_filler
+
+    if case.get("forbid_tool_calls"):
+        checks["no_unexpected_tool_call"] = len(tool_calls) == 0
 
     if case.get("expected_tool"):
         expected = case["expected_tool"]
@@ -89,7 +142,24 @@ def score_case(
 
     max_chars = case.get("max_chars")
     if max_chars:
-        checks["within_max_chars"] = 0 < len(content.strip()) <= int(max_chars)
+        checks["within_max_chars"] = 0 < len(stripped) <= int(max_chars)
+
+    if cat == "voice":
+        checks["non_empty"] = bool(stripped)
+        checks["no_markdown_heavy"] = not _has_heavy_markdown(stripped)
+        checks["no_emojis"] = not bool(_EMOJI_RE.search(stripped))
+        checks["no_servile_tone"] = not _has_servile_tone(stripped)
+        checks["voice_concise"] = 0 < _count_sentences(stripped) <= 3
+        if not max_chars:
+            checks["within_max_chars"] = 0 < len(stripped) <= 220
+    elif cat == "persona":
+        checks["non_empty"] = len(stripped) >= 8
+        checks["no_servile_tone"] = not _has_servile_tone(stripped)
+        checks["no_emojis"] = not bool(_EMOJI_RE.search(stripped))
+        checks["restrained_punctuation"] = stripped.count("!") <= 1
+        checks["direct_opening"] = not bool(_DIRECT_OPENING_BAD_RE.search(stripped))
+        eff_max = int(max_chars or 450)
+        checks["within_max_chars"] = 0 < len(stripped) <= eff_max
 
     passed = all(checks.values())
     return {"passed": passed, "checks": checks}
@@ -138,7 +208,7 @@ def evaluate_models(
                 else all_tools
             )
             for case in cases
-            if case.get("expected_tool")
+            if case.get("expected_tool") or case.get("forbid_tool_calls")
         }
 
     results_by_id: dict[str, dict[str, Any]] = {

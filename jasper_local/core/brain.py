@@ -263,6 +263,23 @@ class JasperBrain:
         if removed_imgs:
             cleanup_temp_captures(removed_imgs)
 
+    @staticmethod
+    def _count_unresolved_tool_errors(tool_traces: list[dict[str, Any]]) -> int:
+        """Cuenta errores de herramienta no seguidos por una ejecución exitosa ni bucles."""
+        unresolved = 0
+        pending_errors = 0
+        for tr in tool_traces:
+            status = str(tr.get("status") or "").lower()
+            summary_low = str(tr.get("summary") or "").lower()
+            if "bucle detectado" in summary_low:
+                unresolved += 1
+                continue
+            if status == "error":
+                pending_errors += 1
+            elif status == "executed":
+                pending_errors = 0
+        return unresolved + pending_errors
+
     def _registrar_log_entrenamiento(
         self,
         entrada_usuario: str,
@@ -270,8 +287,10 @@ class JasperBrain:
         tuvo_imagen: bool,
         modo_voz: bool,
         model_used: str,
+        execution_verified: bool = True,
+        unresolved_tool_errors: int = 0,
     ) -> None:
-        """Registra turnos redactados (PII-safe) en training/raw_logs.jsonl para curación."""
+        """Registra turnos redactados (PII-safe, tool_calls-safe) en training/raw_logs.jsonl."""
         mensajes: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": entrada_usuario},
@@ -288,7 +307,7 @@ class JasperBrain:
             mensajes.append(copia)
 
         if self.config.redact_pii_in_logs:
-            mensajes = redact_obj(mensajes)
+            mensajes = redact_obj(mensajes, preserve_tool_args=True)
 
         registro = {
             "id": str(uuid.uuid4()),
@@ -300,6 +319,8 @@ class JasperBrain:
             "corrected_response": None,
             "has_image": tuvo_imagen,
             "voice_mode": modo_voz,
+            "execution_verified": bool(execution_verified),
+            "unresolved_tool_errors": int(unresolved_tool_errors),
             "messages": mensajes,
         }
         self.config.raw_logs_path.parent.mkdir(parents=True, exist_ok=True)
@@ -588,14 +609,14 @@ class JasperBrain:
             metrics=metrics.to_dict(),
         )
 
-        if (
-            metrics.tool_calls_count >= 2
-            and pending_confirmation is None
-            and not any(
-                "bucle detectado" in str(t.get("summary") or "").lower()
-                for t in tool_traces
-            )
-        ):
+        unresolved_errors = self._count_unresolved_tool_errors(tool_traces)
+        has_loop = any(
+            "bucle detectado" in str(t.get("summary") or "").lower()
+            for t in tool_traces
+        )
+        execution_verified = unresolved_errors == 0 and not has_loop
+
+        if metrics.tool_calls_count >= 2 and pending_confirmation is None:
             unique_tools = list(
                 dict.fromkeys(str(t.get("name") or "") for t in tool_traces if t.get("name"))
             )
@@ -604,12 +625,13 @@ class JasperBrain:
                 f"Herramientas: {', '.join(unique_tools[:6])}. "
                 f"Resultado: {final_text.strip()[:220]}"
             )
+            ep_outcome = "completed" if execution_verified else "partial_error"
             try:
                 self.memory.guardar_episodio(
                     session_id=self.session_id,
                     title=ep_title,
                     summary=ep_summary,
-                    outcome="completed",
+                    outcome=ep_outcome,
                     tags=unique_tools[:6],
                 )
             except Exception as exc:
@@ -623,6 +645,8 @@ class JasperBrain:
                     tuvo_imagen=has_image,
                     modo_voz=modo_voz,
                     model_used=active_model,
+                    execution_verified=execution_verified,
+                    unresolved_tool_errors=unresolved_errors,
                 )
             except OSError as exc:
                 logger.warning("No se pudo guardar log de entrenamiento: %s", exc)

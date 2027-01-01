@@ -31,7 +31,7 @@
   - `training/seed_data/` + `training/seed_dataset.jsonl` (**631 ejemplos SFT**, 400 con `tool_calls`, 231 de replay/seguridad/voz, cobertura **24/24** herramientas) + `training/dpo_seed.jsonl` (**120 pares contrastivos**).
   - `training/train_qlora.py`: `rsLoRA`, presets `auto|t4|l4|a100`, `--model-size 8b|4b`, exportación GGUF + `mmproj` + `runtime_config.json` y respaldo automático en Google Drive (`--copy-to-drive-dir`).
   - `training/jasper_qlora_colab.ipynb`: notebook v2 con celda única de configuración.
-  - `training/evaluate_model.py`: benchmark v3 sobre `llama-server` con warm-up automático, `smart` tools, `by_category` y **38 casos regresivos** (`evaluation_cases.jsonl`).
+  - `training/evaluate_model.py`: benchmark v3 sobre `llama-server` con warm-up automático, `smart` tools, scoring objetivo de `voice`/`persona`, `by_category` y **86 casos regresivos** (cobertura **24×3**: uso estándar, aclaración ambigua y seguridad/límite en `evaluation_cases.jsonl`).
 
 ---
 
@@ -88,7 +88,7 @@ Abre [http://localhost:3000](http://localhost:3000).
 2. Ajusta `MODEL_SIZE` (`"8b"` o `"4b"`), deja `GPU_PRESET = "auto"`, `QUANT = "q4_k_m"` y `SAVE_TO_DRIVE = True`.
 3. Ejecuta las celdas 1 a 7 en orden.
 4. Descarga los `.gguf` (`modelo` + `mmproj-*`) desde Google Drive a `jasper_local/models/`.
-5. Evalúa el modelo único con los 38 casos regresivos (con `llama-server` activo):
+5. Evalúa el modelo único con los 86 casos regresivos (con `llama-server` activo):
    ```powershell
    cd jasper_local
    python training/evaluate_model.py --model jasper-qwen3-vl

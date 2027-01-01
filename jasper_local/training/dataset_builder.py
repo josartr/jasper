@@ -23,7 +23,7 @@ BASE_DIR = TRAINING_DIR.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from training.pii_redactor import redact_obj
+from training.pii_redactor import redact_conversation, redact_obj
 
 DEFAULT_SEED = TRAINING_DIR / "seed_dataset.jsonl"
 DEFAULT_DPO_SEED = TRAINING_DIR / "dpo_seed.jsonl"
@@ -114,10 +114,66 @@ def _serializar_tool_calls(tool_calls: Any, valid_tools: set[str] | None = None)
     return limpios, True
 
 
+_TOOL_ERROR_MARKERS = (
+    "error ejecutando",
+    "bucle detectado",
+    "herramienta no registrada",
+    "faltan parámetros requeridos",
+    "traceback (most recent call last)",
+)
+
+
+def _is_tool_output_error(content: str) -> bool:
+    text = (content or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    if "bloqueado_por_protocolo_de_seguridad" in low:
+        return False
+    if any(marker in low for marker in _TOOL_ERROR_MARKERS):
+        return True
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                if obj.get("configurado") is False:
+                    return False
+                if obj.get("error"):
+                    return True
+        except json.JSONDecodeError:
+            pass
+    return False
+
+
+def tiene_error_herramienta_no_resuelto(registro: dict[str, Any]) -> bool:
+    """Devuelve True si el turno/episodio tiene errores de herramienta no resueltos."""
+    if registro.get("execution_verified") is False:
+        return True
+    try:
+        if int(registro.get("unresolved_tool_errors") or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    if str(registro.get("outcome") or "").strip().lower() in {"failed", "error", "partial_error"}:
+        return True
+
+    last_tool_failed = False
+    for msg in registro.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        if str(msg.get("role") or "").strip().lower() == "tool":
+            if _is_tool_output_error(str(msg.get("content") or "")):
+                last_tool_failed = True
+            else:
+                last_tool_failed = False
+    return last_tool_failed
+
+
 def _normalizar_conversacion(
     registro: dict[str, Any],
     valid_tools: set[str] | None = None,
     apply_pii_redaction: bool = True,
+    preserve_example_domains: bool = False,
 ) -> dict[str, Any] | None:
     mensajes_raw = registro.get("messages")
     if not isinstance(mensajes_raw, list) or len(mensajes_raw) < 2:
@@ -165,9 +221,123 @@ def _normalizar_conversacion(
         return None
 
     if apply_pii_redaction:
-        normalizados = redact_obj(normalizados)
+        normalizados = redact_conversation(
+            normalizados,
+            preserve_example_domains=preserve_example_domains,
+        )
 
     return {"messages": normalizados}
+
+
+def _extract_last_tool_turn(messages: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Extrae el último turno user -> (assistant/tool)* -> assistant de una sesión."""
+    last_user_idx = None
+    for idx in range(len(messages) - 1, -1, -1):
+        if str(messages[idx].get("role") or "").lower() == "user":
+            last_user_idx = idx
+            break
+    if last_user_idx is None:
+        return None
+    slice_msgs = messages[last_user_idx:]
+    if len(slice_msgs) < 2:
+        return None
+    has_tool_call = any(bool(m.get("tool_calls")) for m in slice_msgs)
+    has_final_assistant = any(
+        str(m.get("role") or "").lower() == "assistant" and str(m.get("content") or "").strip()
+        for m in slice_msgs
+    )
+    if not (has_tool_call and has_final_assistant):
+        return None
+    return slice_msgs
+
+
+def ingestar_episodios_como_candidatos(
+    db_path: Path,
+    raw_path: Path = DEFAULT_RAW,
+    limite: int = 100,
+) -> dict[str, int]:
+    """Importa episodios `completed` verificados desde SQLite a raw_logs.jsonl con approved=False."""
+    from config import SYSTEM_PROMPT
+    from core.memory import JasperMemory
+
+    db = Path(db_path)
+    if not db.is_file():
+        return {"episodios_revisados": 0, "candidatos_agregados": 0, "episodios_omitidos": 0}
+
+    existing = _cargar_jsonl(raw_path)
+    seen_ep_ids = {str(r.get("episode_id")) for r in existing if r.get("episode_id")}
+    seen_fps = {
+        hashlib.sha256(
+            json.dumps(r.get("messages") or [], sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        for r in existing
+    }
+
+    revisados = 0
+    agregados = 0
+    omitidos = 0
+    nuevos: list[dict[str, Any]] = []
+
+    mem = JasperMemory(db)
+    try:
+        episodes = mem.listar_episodios(limite=limite)
+        for ep in episodes:
+            revisados += 1
+            ep_id = str(ep.get("id") or "")
+            if not ep_id or ep_id in seen_ep_ids:
+                omitidos += 1
+                continue
+            if str(ep.get("outcome") or "").strip().lower() != "completed":
+                omitidos += 1
+                continue
+            session_id = str(ep.get("session_id") or "")
+            if not session_id:
+                omitidos += 1
+                continue
+            history = mem.cargar_historial(session_id, limite=32)
+            turn_slice = _extract_last_tool_turn(history)
+            if not turn_slice or tiene_error_herramienta_no_resuelto({"messages": turn_slice}):
+                omitidos += 1
+                continue
+            full_msgs = [{"role": "system", "content": SYSTEM_PROMPT}, *turn_slice]
+            redacted_msgs = redact_conversation(full_msgs, preserve_example_domains=False)
+            fp = hashlib.sha256(
+                json.dumps(redacted_msgs, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            if fp in seen_fps:
+                omitidos += 1
+                continue
+            seen_ep_ids.add(ep_id)
+            seen_fps.add(fp)
+            nuevos.append(
+                {
+                    "id": f"ep-{ep_id}",
+                    "episode_id": ep_id,
+                    "source": "episode",
+                    "session_id": session_id,
+                    "timestamp": str(ep.get("created_at") or ""),
+                    "approved": False,
+                    "rejected": False,
+                    "corrected_response": None,
+                    "has_image": False,
+                    "voice_mode": False,
+                    "execution_verified": True,
+                    "unresolved_tool_errors": 0,
+                    "messages": redacted_msgs,
+                }
+            )
+            agregados += 1
+    finally:
+        mem.cerrar()
+
+    if nuevos:
+        _escribir_jsonl(raw_path, [*existing, *nuevos])
+
+    return {
+        "episodios_revisados": revisados,
+        "candidatos_agregados": agregados,
+        "episodios_omitidos": omitidos,
+    }
 
 
 def _stratified_split(
@@ -228,7 +398,8 @@ def _extraer_dpo_desde_raw(raw_items: list[dict[str, Any]]) -> list[dict[str, An
                     "prompt": prompt,
                     "chosen": [{"role": "assistant", "content": corrected}],
                     "rejected": [{"role": "assistant", "content": asst_msg.get("content", "")}],
-                }
+                },
+                preserve_tool_args=True,
             )
         )
     return pairs
@@ -246,30 +417,49 @@ def construir_dataset(
     val_path: Path | None = None,
     dpo_out_path: Path | None = None,
     vision_out_path: Path | None = None,
-) -> dict[str, int]:
+    min_replay_ratio: float = 0.30,
+    episodes_db_path: Path | None = None,
+) -> dict[str, Any]:
+    if episodes_db_path is not None and Path(episodes_db_path).is_file():
+        ingestar_episodios_como_candidatos(Path(episodes_db_path), raw_path=raw_path)
+
     seed_items = _cargar_jsonl(seed_path)
     raw_items = _cargar_jsonl(raw_path)
     dpo_seed_items = _cargar_jsonl(dpo_seed_path)
     valid_tools = None if allow_unknown_tools else (_get_valid_tool_names() or None)
 
-    filtrados_raw = [
+    candidatos_raw = [
         item
         for item in raw_items
         if (incluir_no_aprobados or item.get("approved") is True)
         and not item.get("has_image", False)
         and not item.get("rejected", False)
     ]
+    filtrados_raw: list[dict[str, Any]] = []
+    raw_descartados_error_tool = 0
+    for item in candidatos_raw:
+        if tiene_error_herramienta_no_resuelto(item):
+            raw_descartados_error_tool += 1
+            continue
+        filtrados_raw.append(item)
+
     omitidos_sin_revision = sum(
         1 for item in raw_items if item.get("approved") is not True and not item.get("rejected", False)
     )
     omitidos_con_imagen = sum(1 for item in raw_items if item.get("has_image", False))
 
     vistos: set[str] = set()
-    finales: list[dict[str, Any]] = []
+    seed_norm: list[dict[str, Any]] = []
+    raw_norm: list[dict[str, Any]] = []
     descartados = 0
 
-    for origen in [*seed_items, *filtrados_raw]:
-        norm = _normalizar_conversacion(origen, valid_tools=valid_tools, apply_pii_redaction=True)
+    for origen in seed_items:
+        norm = _normalizar_conversacion(
+            origen,
+            valid_tools=valid_tools,
+            apply_pii_redaction=True,
+            preserve_example_domains=True,
+        )
         if norm is None:
             descartados += 1
             continue
@@ -279,8 +469,41 @@ def construir_dataset(
         if huella in vistos:
             continue
         vistos.add(huella)
-        finales.append(norm)
+        seed_norm.append(norm)
 
+    for origen in filtrados_raw:
+        norm = _normalizar_conversacion(
+            origen,
+            valid_tools=valid_tools,
+            apply_pii_redaction=True,
+            preserve_example_domains=False,
+        )
+        if norm is None:
+            descartados += 1
+            continue
+        huella = hashlib.sha256(
+            json.dumps(norm, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        if huella in vistos:
+            continue
+        vistos.add(huella)
+        raw_norm.append(norm)
+
+    raw_with_tools = [ej for ej in raw_norm if any("tool_calls" in m for m in ej["messages"])]
+    raw_without_tools = [ej for ej in raw_norm if not any("tool_calls" in m for m in ej["messages"])]
+    seed_tool_count = sum(1 for ej in seed_norm if any("tool_calls" in m for m in ej["messages"]))
+    non_tool_count = (len(seed_norm) - seed_tool_count) + len(raw_without_tools)
+
+    raw_omitidos_balance_replay = 0
+    kept_raw_tools = raw_with_tools
+    if non_tool_count > 0 and 0.0 < min_replay_ratio < 1.0:
+        max_total_tools = int(non_tool_count * (1.0 - min_replay_ratio) / min_replay_ratio)
+        allowed_raw_tools = max(0, max_total_tools - seed_tool_count)
+        if len(raw_with_tools) > allowed_raw_tools:
+            raw_omitidos_balance_replay = len(raw_with_tools) - allowed_raw_tools
+            kept_raw_tools = raw_with_tools[:allowed_raw_tools]
+
+    finales = [*seed_norm, *raw_without_tools, *kept_raw_tools]
     _escribir_jsonl(output_path, finales)
 
     eff_train = train_path or output_path.with_name("dataset_train.jsonl")
@@ -294,7 +517,11 @@ def construir_dataset(
     dpo_seen: set[str] = set()
     dpo_all: list[dict[str, Any]] = []
     for raw_pair in [*dpo_seed_items, *_extraer_dpo_desde_raw(raw_items)]:
-        pair = redact_obj(raw_pair)
+        pair = redact_obj(
+            raw_pair,
+            preserve_tool_args=True,
+            preserve_example_domains=(raw_pair in dpo_seed_items),
+        )
         chosen_list = pair.get("chosen") if isinstance(pair, dict) else None
         if not isinstance(chosen_list, list) or not chosen_list:
             continue
@@ -316,7 +543,7 @@ def construir_dataset(
     # Vision dataset (solo registros aprobados con imagen real referenciada en disco)
     eff_vision = vision_out_path or output_path.with_name("vision_dataset.jsonl")
     vision_items = [
-        redact_obj(item)
+        redact_obj(item, preserve_tool_args=True)
         for item in raw_items
         if item.get("approved") is True
         and item.get("has_image") is True
@@ -327,17 +554,21 @@ def construir_dataset(
         _escribir_jsonl(eff_vision, vision_items)
 
     con_tools = sum(1 for ej in finales if any("tool_calls" in m for m in ej["messages"]))
+    replay_ratio = round((len(finales) - con_tools) / max(1, len(finales)), 4)
 
     return {
         "seed_leidos": len(seed_items),
         "raw_leidos": len(filtrados_raw),
         "raw_pendientes_revision": omitidos_sin_revision,
         "raw_con_imagen_omitidos": omitidos_con_imagen,
+        "raw_descartados_error_tool": raw_descartados_error_tool,
+        "raw_omitidos_balance_replay": raw_omitidos_balance_replay,
         "descartados": descartados,
         "total_final": len(finales),
         "train_split": len(train_items),
         "val_split": len(val_items),
         "con_tool_calls": con_tools,
+        "replay_ratio": replay_ratio,
         "dpo_total": len(dpo_all),
         "vision_total": len(vision_items),
     }
@@ -357,7 +588,7 @@ def revisar_logs_interactivo(raw_path: Path) -> None:
         u_msg = next((m.get("content", "") for m in msgs if m.get("role") == "user"), "")
         a_msg = next((m.get("content", "") for m in reversed(msgs) if m.get("role") == "assistant" and m.get("content")), "")
         print("\n" + "=" * 60)
-        print(f"ID: {rec.get('id', '?')} | Voz: {rec.get('voice_mode')} | Imagen: {rec.get('has_image')}")
+        print(f"ID: {rec.get('id', '?')} | Fuente: {rec.get('source', 'chat')} | Voz: {rec.get('voice_mode')} | Imagen: {rec.get('has_image')}")
         print(f"Arturo     : {u_msg}")
         print(f"J.A.S.P.E.R: {a_msg}")
         choice = input("[a]probar SFT | [r]echazar (DPO) | [s]altar | [q]uit: ").strip().lower()
@@ -380,16 +611,30 @@ def revisar_logs_interactivo(raw_path: Path) -> None:
 
 
 def main() -> None:
+    from config import CONFIG
+
     parser = argparse.ArgumentParser(description="Compila datasets SFT/DPO/Vision para J.A.S.P.E.R. v2.")
     parser.add_argument("--seed", type=Path, default=DEFAULT_SEED)
     parser.add_argument("--dpo-seed", type=Path, default=DEFAULT_DPO_SEED)
     parser.add_argument("--raw", type=Path, default=DEFAULT_RAW)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--val-ratio", type=float, default=0.15)
+    parser.add_argument("--min-replay-ratio", type=float, default=0.30)
+    parser.add_argument(
+        "--ingest-episodes",
+        nargs="?",
+        const=str(CONFIG.db_path),
+        default=None,
+        help="Importa episodios completed verificados desde SQLite a raw_logs.jsonl (siempre approved=false).",
+    )
     parser.add_argument("--all-raw", action="store_true", help="Incluye logs no aprobados (solo tras revisión manual).")
     parser.add_argument("--allow-unknown-tools", action="store_true", help="No descarta nombres de tool fuera del registro.")
     parser.add_argument("--review", action="store_true", help="Inicia revisión interactiva de raw_logs.jsonl.")
     args = parser.parse_args()
+
+    if args.ingest_episodes:
+        ing = ingestar_episodios_como_candidatos(Path(args.ingest_episodes), raw_path=args.raw)
+        print(f"Ingesta de episodios -> revisados={ing['episodios_revisados']}, agregados={ing['candidatos_agregados']}, omitidos={ing['episodios_omitidos']}")
 
     if args.review:
         revisar_logs_interactivo(args.raw)
@@ -403,10 +648,11 @@ def main() -> None:
         allow_unknown_tools=args.allow_unknown_tools,
         val_ratio=args.val_ratio,
         dpo_seed_path=args.dpo_seed,
+        min_replay_ratio=args.min_replay_ratio,
     )
     print("Datasets J.A.S.P.E.R. v2 compilados:")
     for k, v in stats.items():
-        print(f"  - {k:24s}: {v}")
+        print(f"  - {k:28s}: {v}")
 
 
 if __name__ == "__main__":

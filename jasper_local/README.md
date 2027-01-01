@@ -36,16 +36,16 @@ jasper_local/
 │   └── tools_windows.py         # Capa de compatibilidad
 ├── training/
 │   ├── prompt_format.py         # ChatML + <tools> + render_runtime_config()
-│   ├── pii_redactor.py          # Redacción automática de secretos/PII
+│   ├── pii_redactor.py          # Redacción automática de secretos/PII consciente de tool_calls
 │   ├── seed_data/               # Paquete modular (agent_scenarios, safety_and_reasoning, life_scenarios, dpo_pairs)
 │   ├── generate_synthetic_dataset.py # Validación estricta (24/24 tools, args, 0 muletillas, 0 duplicados)
 │   ├── seed_dataset.jsonl       # 631 ejemplos SFT únicos (400 tool_calls, 231 replay/seguridad/voz)
 │   ├── dpo_seed.jsonl           # 120 pares DPO contrastivos únicos
-│   ├── dataset_builder.py       # Split estratificado train/val + DPO dedup/filtro + vision + --review
+│   ├── dataset_builder.py       # Split estratificado + filtro errores + --ingest-episodes + balance replay
 │   ├── train_qlora.py           # rsLoRA, presets auto/t4/l4/a100, --model-size 8b|4b, Drive backup
 │   ├── jasper_qlora_colab.ipynb # Notebook Google Colab v2 sin Ollama
-│   ├── evaluate_model.py        # Benchmark automático v3 sobre llama-server (warm-up, smart, by_category)
-│   └── evaluation_cases.jsonl   # 38 casos regresivos
+│   ├── evaluate_model.py        # Benchmark automático v3 sobre llama-server (warm-up, smart, voice/persona, by_category)
+│   └── evaluation_cases.jsonl   # 86 casos regresivos (cobertura 24×3)
 └── tests/                       # Suite unittest completa (runtime llama.cpp, life/home, core, daemon, API, training)
 ```
 
