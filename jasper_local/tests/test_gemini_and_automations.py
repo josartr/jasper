@@ -173,13 +173,71 @@ class GeminiAndAutomationsTests(unittest.TestCase):
         pro_gen = captured_payloads[1].get("generationConfig", {})
         self.assertNotIn("thinkingConfig", pro_gen)
 
+    def test_gemini_thinking_level_for_3x_and_legacy_25(self) -> None:
+        captured_payloads: list[dict] = []
+        sse = [
+            b'data: {"candidates":[{"content":{"parts":[{"text":"OK."}]}}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+
+        def _fake_urlopen(req, timeout=None):
+            captured_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeSSEResp(sse)
+
+        sample_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "estado_sistema",
+                    "description": "Estado",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        cli = GeminiClient(api_key="AIza-test-key", max_retries=0)
+        with mock.patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen):
+            # 0: 3.5-flash-lite sin tools, think=False -> minimal (sin thinkingBudget)
+            cli.chat(model="gemini-3.5-flash-lite", messages=[{"role": "user", "content": "hola"}], think=False)
+            # 1: 3.5-flash-lite con tools, think=False -> low (sin thinkingBudget)
+            cli.chat(
+                model="gemini-3.5-flash-lite",
+                messages=[{"role": "user", "content": "estado"}],
+                tools=sample_tools,
+                think=False,
+            )
+            # 2: 3.5-flash-lite con think=True -> high + includeThoughts
+            cli.chat(model="gemini-3.5-flash-lite", messages=[{"role": "user", "content": "analiza"}], think=True)
+            # 3: 3.1-pro con think=False -> low
+            cli.chat(model="gemini-3.1-pro", messages=[{"role": "user", "content": "resumen"}], think=False)
+            # 4: legacy 2.5-flash con think=False -> thinkingBudget: 0
+            cli.chat(model="gemini-2.5-flash", messages=[{"role": "user", "content": "hola"}], think=False)
+
+        tc0 = captured_payloads[0]["generationConfig"]["thinkingConfig"]
+        self.assertEqual(tc0, {"thinkingLevel": "minimal"})
+        self.assertNotIn("thinkingBudget", tc0)
+
+        tc1 = captured_payloads[1]["generationConfig"]["thinkingConfig"]
+        self.assertEqual(tc1, {"thinkingLevel": "low"})
+        self.assertNotIn("thinkingBudget", tc1)
+
+        tc2 = captured_payloads[2]["generationConfig"]["thinkingConfig"]
+        self.assertEqual(tc2, {"thinkingLevel": "high", "includeThoughts": True})
+        self.assertNotIn("thinkingBudget", tc2)
+
+        tc3 = captured_payloads[3]["generationConfig"]["thinkingConfig"]
+        self.assertEqual(tc3, {"thinkingLevel": "low"})
+        self.assertNotIn("thinkingBudget", tc3)
+
+        tc4 = captured_payloads[4]["generationConfig"]["thinkingConfig"]
+        self.assertEqual(tc4, {"thinkingBudget": 0})
+
     def test_gemini_config_validation_and_runtime_skips_llama(self) -> None:
         with self.assertRaises(ValueError):
             JasperConfig(llm_provider="gemini", gemini_api_key="")
         cfg = JasperConfig(
             llm_provider="gemini",
             gemini_api_key="AIza-secret",
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
         )
         mgr = LlamaServerManager(cfg)
         with mock.patch("core.llama_runtime.subprocess.Popen") as mocked_popen:

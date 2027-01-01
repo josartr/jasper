@@ -344,7 +344,7 @@ def load_config() -> JasperConfig:
     provider = (os.getenv("JASPER_LLM_PROVIDER", "llamacpp").strip().lower() or "llamacpp")
     gemini_key = (os.getenv("JASPER_GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
     raw_model = os.getenv("JASPER_MODEL", "").strip()
-    default_model = "gemini-2.5-flash" if provider == "gemini" else "jasper-qwen3-vl"
+    default_model = "gemini-3.5-flash-lite" if provider == "gemini" else "jasper-qwen3-vl"
     raw_tool_sel = os.getenv("JASPER_TOOL_SELECTION", "").strip()
     default_tool_sel = "all" if provider == "gemini" else "smart"
     cfg = JasperConfig(

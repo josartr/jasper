@@ -207,9 +207,14 @@ def _convert_messages_to_gemini(
     return system_instruction, contents
 
 
-def _supports_thinking_config(model_name: str) -> bool:
+def _is_thinking_level_model(model_name: str) -> bool:
     low = (model_name or "").lower()
-    return any(tok in low for tok in ("2.5", "gemini-3", "thinking"))
+    return any(tok in low for tok in ("gemini-3", "gemini-4", "neon", "helium", "hydrogen", "carbon"))
+
+
+def _is_legacy_budget_model(model_name: str) -> bool:
+    low = (model_name or "").lower()
+    return "2.5" in low
 
 
 def _format_http_error(code: int, body: str, model: str = "") -> str:
@@ -231,7 +236,7 @@ def _format_http_error(code: int, body: str, model: str = "") -> str:
     if code == 404:
         return (
             f"Modelo de Gemini no encontrado: '{model}' (HTTP 404). "
-            f"Prueba JASPER_MODEL=gemini-2.5-flash o gemini-2.5-pro. {detail}".strip()
+            f"Prueba JASPER_MODEL=gemini-3.5-flash-lite o gemini-3.6-flash. {detail}".strip()
         )
     if code == 429:
         return (
@@ -263,7 +268,7 @@ class GeminiClient:
         self.max_retries = max(0, int(max_retries))
 
     def _clean_model_name(self, model: str) -> str:
-        name = (model or "gemini-2.5-flash").strip()
+        name = (model or "gemini-3.5-flash-lite").strip()
         if name.startswith("models/"):
             name = name[len("models/") :]
         return name
@@ -413,7 +418,16 @@ class GeminiClient:
         if max_out is not None:
             gen_cfg["maxOutputTokens"] = int(max_out)
 
-        if _supports_thinking_config(clean_model):
+        if _is_thinking_level_model(clean_model):
+            low_name = clean_model.lower()
+            if think is True:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": "high", "includeThoughts": True}
+            elif think is False:
+                if any(tok in low_name for tok in ("pro", "neon", "hydrogen", "carbon")):
+                    gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
+                else:
+                    gen_cfg["thinkingConfig"] = {"thinkingLevel": "low" if gemini_tools else "minimal"}
+        elif _is_legacy_budget_model(clean_model):
             if think is True:
                 gen_cfg["thinkingConfig"] = {"includeThoughts": True, "thinkingBudget": 2048}
             elif think is False and "pro" not in clean_model.lower():

@@ -198,7 +198,7 @@ class LlamaServerManager:
     def ensure_started(self, wait_timeout_sec: float = 90.0) -> tuple[bool, str]:
         if str(getattr(self.config, "llm_provider", "llamacpp")).strip().lower() == "gemini":
             self._last_error = ""
-            model = getattr(self.config, "model", "gemini-2.5-flash")
+            model = getattr(self.config, "model", "gemini-3.5-flash-lite")
             return True, f"Proveedor Gemini API activo ({model})."
         base_url = str(getattr(self.config, "llm_url", "http://127.0.0.1:8080")).rstrip("/")
         if not _is_localhost_url(base_url):
