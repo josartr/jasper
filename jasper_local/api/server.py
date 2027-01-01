@@ -12,7 +12,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -266,10 +266,13 @@ def create_app(
     # ------------------------------------------------------------------
     @app.get("/api/health")
     def health() -> dict[str, Any]:
+        is_gemini = cfg.llm_provider == "gemini"
+        eff_url = cfg.gemini_base_url if is_gemini else cfg.llm_url
+        probe_timeout = 5.0 if is_gemini else 2.0
         llm_online = False
         models: list[dict[str, Any]] = []
         try:
-            models = br.client.list_models(timeout=2.0)
+            models = br.client.list_models(timeout=probe_timeout)
             llm_online = True
         except Exception:
             pass
@@ -279,7 +282,7 @@ def create_app(
             "llmProvider": cfg.llm_provider,
             "model": br.model,
             "llmOnline": llm_online,
-            "llmUrl": cfg.llm_url,
+            "llmUrl": eff_url,
             "runtimeManaged": bool(runtime_mgr is not None and runtime_mgr.is_managed_running),
             "runtimeError": runtime_mgr.last_error if runtime_mgr is not None else "",
             "models": models,
@@ -292,11 +295,12 @@ def create_app(
 
     @app.get("/api/llm/models", dependencies=[Depends(_verify_token)])
     def llm_models() -> dict[str, Any]:
+        eff_url = cfg.gemini_base_url if cfg.llm_provider == "gemini" else cfg.llm_url
         try:
-            models = br.client.list_models(timeout=4.0)
-            return {"online": True, "url": cfg.llm_url, "models": models}
+            models = br.client.list_models(timeout=5.0 if cfg.llm_provider == "gemini" else 4.0)
+            return {"online": True, "url": eff_url, "models": models}
         except Exception as exc:
-            return {"online": False, "url": cfg.llm_url, "models": [], "error": str(exc)}
+            return {"online": False, "url": eff_url, "models": [], "error": str(exc)}
 
     @app.get("/api/telemetry", dependencies=[Depends(_verify_token)])
     def telemetry() -> dict[str, Any]:
@@ -659,5 +663,22 @@ def create_app(
             if full_path and target.is_file() and target.is_relative_to(dist_dir.resolve()):
                 return FileResponse(str(target))
             return FileResponse(str(dist_dir / "index.html"))
+    else:
+        @app.get("/", response_class=HTMLResponse)
+        def api_landing() -> str:
+            return (
+                "<!doctype html><html lang='es'><head><meta charset='utf-8'>"
+                "<title>J.A.S.P.E.R. API Activa</title></head>"
+                "<body style='font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:2rem;line-height:1.6'>"
+                "<h1>J.A.S.P.E.R. API en línea</h1>"
+                f"<p>Proveedor: <strong>{cfg.llm_provider}</strong> · Modelo: <strong>{br.model}</strong></p>"
+                "<p>La carpeta compilada <code>dist/</code> del HUD web aún no existe.</p>"
+                "<ul>"
+                "<li><strong>Opción 1 (un solo servidor en :8765):</strong> en la raíz del repo ejecuta <code>npm install &amp;&amp; npm run build</code> y reinicia <code>python main.py --modo web</code>.</li>"
+                "<li><strong>Opción 2 (desarrollo en :3000):</strong> abre otra terminal en la raíz del repo, ejecuta <code>npm run dev</code> y visita <a href='http://localhost:3000' style='color:#38bdf8'>http://localhost:3000</a>.</li>"
+                "</ul>"
+                "<p>Diagnóstico JSON: <a href='/api/health' style='color:#38bdf8'>/api/health</a></p>"
+                "</body></html>"
+            )
 
     return app
