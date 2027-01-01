@@ -1,12 +1,16 @@
 """Módulo de voz offline: faster-whisper (STT), VAD adaptativo, wake word fonético, DSP estilo JARVIS, earcons y presencia."""
 from __future__ import annotations
 
+import io
+import logging
 import math
 import os
 import queue
 import re
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import unicodedata
@@ -17,6 +21,8 @@ from pathlib import Path
 from typing import Any
 
 from config import CONFIG
+
+logger = logging.getLogger("jasper.voice")
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+(?=[A-ZÁÉÍÓÚÑ0-9\[¡¿\"])")
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
@@ -272,6 +278,38 @@ def build_presence_greeting(
     return f"En línea. {saludo}, {user_name}. Sistemas nominales."
 
 
+def _samples_to_wav_bytes(samples: Any, sample_rate: int) -> bytes:
+    """Convierte muestras float [-1.0, 1.0] (list o ndarray) a WAV PCM 16-bit mono en memoria."""
+    pcm_vals = [max(-32768, min(32767, int(round(float(x) * 32767.0)))) for x in samples]
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(struct.pack(f"<{len(pcm_vals)}h", *pcm_vals))
+    return buf.getvalue()
+
+
+def _play_audio_blocking(samples: Any, sample_rate: int) -> None:
+    """Reproduce audio con sounddevice; en Windows hace fallback a winsound si PortAudio falla."""
+    try:
+        import numpy as np  # type: ignore
+        import sounddevice as sd  # type: ignore
+
+        arr = np.asarray(samples, dtype=np.float32)
+        sd.play(arr, sample_rate)
+        sd.wait()
+        return
+    except Exception as exc:
+        logger.warning("sounddevice falló (%s); intentando reproducción nativa.", exc)
+        if sys.platform == "win32":
+            import winsound  # type: ignore
+
+            winsound.PlaySound(_samples_to_wav_bytes(samples, sample_rate), winsound.SND_MEMORY)
+            return
+        raise
+
+
 class SpeechQueue:
     """Cola de síntesis TTS en hilo dedicado con DSP estilo JARVIS, earcons e interrupción (barge-in)."""
 
@@ -293,11 +331,19 @@ class SpeechQueue:
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._stop_event = threading.Event()
         self._speaking_event = threading.Event()
+        self._state_lock = threading.Lock()
+        self._pending_items = 0
+        self._idle_event = threading.Event()
+        self._idle_event.set()
         self._thread = threading.Thread(target=self._worker, daemon=True, name="jasper-tts")
         self._started = False
 
     def _check_piper(self) -> bool:
-        if not self._piper_voice_model or not Path(self._piper_voice_model).is_file():
+        if not self._piper_voice_model:
+            return False
+        if not Path(self._piper_voice_model).is_file():
+            return False
+        if not Path(f"{self._piper_voice_model}.json").is_file():
             return False
         return Path(self._piper_bin).is_file() or shutil.which(self._piper_bin) is not None
 
@@ -328,20 +374,17 @@ class SpeechQueue:
         if not self._earcons:
             return
         try:
-            import numpy as np  # type: ignore
-            import sounddevice as sd  # type: ignore
-
-            sr = 22050
-            samples = np.asarray(synthesize_earcon(kind, sample_rate=sr), dtype=np.float32)
-            sd.play(samples, sr)
-            sd.wait()
-        except Exception:
-            pass
+            _play_audio_blocking(synthesize_earcon(kind, sample_rate=22050), 22050)
+        except Exception as exc:
+            logger.warning("Error reproduciendo earcon '%s': %s", kind, exc)
 
     def enqueue(self, text: str) -> None:
         cleaned = clean_text_for_tts(text)
         if not cleaned:
             return
+        with self._state_lock:
+            self._pending_items += 1
+            self._idle_event.clear()
         self._ensure_started()
         self._stop_event.clear()
         self._queue.put(cleaned)
@@ -349,17 +392,31 @@ class SpeechQueue:
     def interrupt(self) -> None:
         """Detiene la reproducción actual y vacía la cola (barge-in)."""
         self._stop_event.set()
+        drained = 0
         while True:
             try:
-                self._queue.get_nowait()
+                item = self._queue.get_nowait()
+                if item is not None:
+                    drained += 1
             except queue.Empty:
                 break
+        with self._state_lock:
+            self._pending_items = max(0, self._pending_items - drained)
+            if self._pending_items == 0 and not self._speaking_event.is_set():
+                self._idle_event.set()
         try:
             import sounddevice as sd  # type: ignore
 
             sd.stop()
         except Exception:
             pass
+        if sys.platform == "win32":
+            try:
+                import winsound  # type: ignore
+
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            except Exception:
+                pass
         if self._pyttsx3_engine is not None:
             try:
                 self._pyttsx3_engine.stop()
@@ -368,15 +425,7 @@ class SpeechQueue:
         self._speaking_event.clear()
 
     def wait_idle(self, timeout: float = 30.0) -> None:
-        if not self._started:
-            return
-        import time
-
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self._queue.empty() and not self._speaking_event.is_set():
-                return
-            time.sleep(0.05)
+        self._idle_event.wait(timeout=timeout)
 
     def _speak_once(self, texto: str) -> None:
         if self._stop_event.is_set():
@@ -384,12 +433,11 @@ class SpeechQueue:
         self._speaking_event.set()
         try:
             if self._piper_ok:
-                import numpy as np  # type: ignore
-                import sounddevice as sd  # type: ignore
-
                 wav_tmp = Path(tempfile.gettempdir()) / f"jasper_tts_{uuid.uuid4().hex[:10]}.wav"
                 try:
-                    subprocess.run(
+                    piper_path = Path(self._piper_bin)
+                    piper_cwd = str(piper_path.resolve().parent) if piper_path.is_file() else None
+                    proc = subprocess.run(
                         [
                             self._piper_bin,
                             "--model",
@@ -399,22 +447,36 @@ class SpeechQueue:
                         ],
                         input=texto.encode("utf-8"),
                         stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=True,
+                        stderr=subprocess.PIPE,
+                        cwd=piper_cwd,
+                        check=False,
                         shell=False,
                         timeout=25,
                     )
+                    if proc.returncode != 0:
+                        err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+                        raise RuntimeError(err_msg or f"exit {proc.returncode}")
                     if self._stop_event.is_set():
                         return
+                    if not wav_tmp.is_file() or wav_tmp.stat().st_size <= 44:
+                        raise RuntimeError("Piper generó un archivo WAV vacío o inválido.")
                     with wave.open(str(wav_tmp), "rb") as wf:
                         sr = wf.getframerate()
-                        frames = wf.readframes(wf.getnframes())
-                    muestras = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+                        nframes = wf.getnframes()
+                        frames = wf.readframes(nframes)
+                    try:
+                        import numpy as np  # type: ignore
+
+                        muestras: Any = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+                    except ImportError:
+                        count = len(frames) // 2
+                        muestras = [val / 32768.0 for val in struct.unpack(f"<{count}h", frames[: count * 2])]
                     if self._postprocess:
                         muestras = process_jarvis_audio(muestras, sr, profile=self._voice_profile)
-                    sd.play(muestras, sr)
-                    sd.wait()
+                    _play_audio_blocking(muestras, sr)
                     return
+                except Exception as exc:
+                    logger.warning("Error en Piper TTS (%s); usando fallback pyttsx3.", exc)
                 finally:
                     if wav_tmp.exists():
                         try:
@@ -422,11 +484,13 @@ class SpeechQueue:
                         except OSError:
                             pass
 
+            if self._stop_event.is_set():
+                return
             engine = self._ensure_pyttsx3()
             engine.say(texto)
             engine.runAndWait()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Error en síntesis TTS: %s", exc)
         finally:
             self._speaking_event.clear()
 
@@ -435,7 +499,13 @@ class SpeechQueue:
             item = self._queue.get()
             if item is None:
                 return
-            self._speak_once(item)
+            try:
+                self._speak_once(item)
+            finally:
+                with self._state_lock:
+                    self._pending_items = max(0, self._pending_items - 1)
+                    if self._pending_items == 0:
+                        self._idle_event.set()
 
     def close(self) -> None:
         self.interrupt()

@@ -1,12 +1,17 @@
 from datetime import datetime, timezone
+import io
 import math
 import tempfile
+import time
 import unittest
+import wave
 from pathlib import Path
 
 from core.memory import JasperMemory
 from modules.vision import map_normalized_coords
 from modules.voice import (
+    SpeechQueue,
+    _samples_to_wav_bytes,
     build_presence_greeting,
     clean_text_for_tts,
     is_quiet_hours,
@@ -92,6 +97,45 @@ class VoiceAndVisionTests(unittest.TestCase):
                 self.assertIn("1 alerta activa", g_busy)
             finally:
                 mem.cerrar()
+
+    def test_speech_queue_wait_idle_waits_for_worker_completion(self) -> None:
+        sq = SpeechQueue(earcons=False)
+        spoken: list[str] = []
+
+        def fake_speak(texto: str) -> None:
+            time.sleep(0.06)
+            spoken.append(texto)
+
+        sq._speak_once = fake_speak  # type: ignore[method-assign]
+        try:
+            sq.enqueue("Sistemas nominales")
+            sq.wait_idle(timeout=2.0)
+        finally:
+            sq.close()
+        self.assertEqual(spoken, ["Sistemas nominales"])
+
+    def test_check_piper_requires_onnx_json_and_wav_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_bin = base / "piper.exe"
+            fake_bin.write_bytes(b"bin")
+            onnx = base / "es_ES-davefx-medium.onnx"
+            onnx.write_bytes(b"onnx")
+
+            sq_missing = SpeechQueue(piper_bin=str(fake_bin), piper_voice_model=str(onnx))
+            self.assertFalse(sq_missing._piper_ok)
+
+            json_cfg = base / "es_ES-davefx-medium.onnx.json"
+            json_cfg.write_text("{}", encoding="utf-8")
+            sq_ok = SpeechQueue(piper_bin=str(fake_bin), piper_voice_model=str(onnx))
+            self.assertTrue(sq_ok._piper_ok)
+
+        wav_data = _samples_to_wav_bytes([0.0, 0.5, -0.5], 22050)
+        with wave.open(io.BytesIO(wav_data), "rb") as wf:
+            self.assertEqual(wf.getnchannels(), 1)
+            self.assertEqual(wf.getsampwidth(), 2)
+            self.assertEqual(wf.getframerate(), 22050)
+            self.assertEqual(wf.getnframes(), 3)
 
 
 if __name__ == "__main__":
