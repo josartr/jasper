@@ -18,6 +18,16 @@ _TOOL_CALL_XML_RE = re.compile(r"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>")
 
 def _validate_localhost_url(url: str) -> str:
     """Valida que el endpoint LLM apunte únicamente a loopback local y normaliza sin /v1."""
+    return _validate_llm_url(url, allow_remote=False, api_key="")
+
+
+def _validate_llm_url(
+    url: str,
+    *,
+    allow_remote: bool = False,
+    api_key: str = "",
+) -> str:
+    """Valida el endpoint LLM (loopback por defecto; remoto solo con allow_remote=True, HTTPS y api_key)."""
     cleaned = (url or "").strip().rstrip("/")
     parsed = urlsplit(cleaned)
     try:
@@ -26,7 +36,7 @@ def _validate_localhost_url(url: str) -> str:
         raise ValueError(f"JASPER_LLM_URL contiene un puerto inválido: {url!r}.") from exc
     if (
         parsed.scheme not in {"http", "https"}
-        or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
+        or not parsed.hostname
         or parsed.username is not None
         or parsed.password is not None
         or parsed.query
@@ -34,7 +44,7 @@ def _validate_localhost_url(url: str) -> str:
         or (port is not None and not 1 <= port <= 65535)
     ):
         raise ValueError(
-            f"JASPER_LLM_URL debe apuntar a localhost/127.0.0.1/::1 (recibido: {url!r})."
+            f"JASPER_LLM_URL debe apuntar a localhost/127.0.0.1/::1 o a un HTTPS remoto válido (recibido: {url!r})."
         )
     path = parsed.path.rstrip("/")
     if path == "/v1":
@@ -43,6 +53,17 @@ def _validate_localhost_url(url: str) -> str:
         raise ValueError(
             f"JASPER_LLM_URL no debe incluir rutas distintas de /v1 (recibido: {url!r})."
         )
+    is_local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    if not is_local:
+        if not allow_remote:
+            raise ValueError(
+                f"JASPER_LLM_URL debe apuntar a localhost/127.0.0.1/::1 (recibido: {url!r}). "
+                "Activa JASPER_ALLOW_REMOTE_LLM=true para usar un servidor remoto."
+            )
+        if parsed.scheme != "https":
+            raise ValueError("JASPER_LLM_URL remoto debe usar https://.")
+        if not (api_key or "").strip():
+            raise ValueError("JASPER_LLM_API_KEY es obligatorio para servidores LLM remotos.")
     host_fmt = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
     netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
     return f"{parsed.scheme}://{netloc}{path}"
@@ -306,8 +327,17 @@ class LLMClient:
         base_url: str = "http://127.0.0.1:8080",
         timeout_sec: float = 180.0,
         max_retries: int = 2,
+        *,
+        allow_remote: bool = False,
+        api_key: str = "",
     ) -> None:
-        self.base_url = _validate_localhost_url(base_url)
+        self.allow_remote = bool(allow_remote)
+        self.api_key = (api_key or "").strip()
+        self.base_url = _validate_llm_url(
+            base_url,
+            allow_remote=self.allow_remote,
+            api_key=self.api_key,
+        )
         self.timeout_sec = timeout_sec
         self.max_retries = max_retries
 
@@ -320,7 +350,11 @@ class LLMClient:
     ) -> Any:
         url = f"{self.base_url}{path}"
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        headers = {"Content-Type": "application/json"} if data is not None else {}
+        headers: dict[str, str] = {"User-Agent": "JASPER-Local-Agent/2.0"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         eff_timeout = timeout if timeout is not None else self.timeout_sec
 

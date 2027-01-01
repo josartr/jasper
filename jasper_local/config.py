@@ -114,6 +114,8 @@ class JasperConfig(BaseModel):
     # Modelo único local y servidor llama.cpp (OpenAI-compatible)
     model: str = Field(default="jasper-qwen3-vl")
     llm_url: str = Field(default="http://127.0.0.1:8080")
+    allow_remote_llm: bool = Field(default=False)
+    llm_api_key: str = Field(default="")
     llm_timeout_sec: float = Field(default=180.0, ge=5.0, le=600.0)
     auto_start_llm: bool = Field(default=True)
     llama_server_bin: str = Field(default="llama-server")
@@ -252,7 +254,7 @@ class JasperConfig(BaseModel):
             raise ValueError("JASPER_LLM_URL contiene una URL o puerto inválido.") from exc
         if (
             parsed.scheme not in {"http", "https"}
-            or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or not parsed.hostname
             or parsed.username is not None
             or parsed.password is not None
             or parsed.path.rstrip("/") not in {"", "/v1"}
@@ -260,7 +262,7 @@ class JasperConfig(BaseModel):
             or parsed.fragment
             or (port is not None and not 1 <= port <= 65535)
         ):
-            raise ValueError("JASPER_LLM_URL debe apuntar a un servidor local (localhost/127.0.0.1/::1).")
+            raise ValueError("JASPER_LLM_URL debe ser una URL válida (localhost o HTTPS remoto sin rutas extra).")
         host_fmt = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
         netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
         return f"{parsed.scheme}://{netloc}"
@@ -282,7 +284,20 @@ class JasperConfig(BaseModel):
         return cleaned
 
     @model_validator(mode="after")
-    def _validate_remote_token_warning(self) -> "JasperConfig":
+    def _validate_remote_llm_policy(self) -> "JasperConfig":
+        parsed = urlsplit(self.llm_url)
+        if parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            if not self.allow_remote_llm:
+                raise ValueError(
+                    "JASPER_LLM_URL debe apuntar a un servidor local (localhost/127.0.0.1/::1), "
+                    "salvo con JASPER_ALLOW_REMOTE_LLM=true."
+                )
+            if parsed.scheme != "https":
+                raise ValueError("JASPER_LLM_URL remoto debe usar https:// para proteger tus datos y token.")
+            if not (self.llm_api_key or "").strip():
+                raise ValueError(
+                    "JASPER_LLM_API_KEY es obligatorio cuando JASPER_LLM_URL apunta a un servidor remoto."
+                )
         return self
 
     def ensure_directories(self) -> None:
@@ -297,6 +312,8 @@ def load_config() -> JasperConfig:
     cfg = JasperConfig(
         model=os.getenv("JASPER_MODEL", "jasper-qwen3-vl"),
         llm_url=os.getenv("JASPER_LLM_URL", "http://127.0.0.1:8080"),
+        allow_remote_llm=_env_bool("JASPER_ALLOW_REMOTE_LLM", False),
+        llm_api_key=os.getenv("JASPER_LLM_API_KEY", "").strip(),
         llm_timeout_sec=_env_float("JASPER_LLM_TIMEOUT_SEC", 180.0),
         auto_start_llm=_env_bool("JASPER_AUTO_START_LLM", True),
         llama_server_bin=os.getenv("JASPER_LLAMA_SERVER_BIN", "llama-server").strip() or "llama-server",

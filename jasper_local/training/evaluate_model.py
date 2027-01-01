@@ -183,6 +183,8 @@ def evaluate_models(
         base_url=llm_url or CONFIG.llm_url,
         timeout_sec=timeout_sec,
         max_retries=0,
+        allow_remote=CONFIG.allow_remote_llm,
+        api_key=CONFIG.llm_api_key,
     )
     eff_tool_mode = (tool_selection or "smart").strip().lower()
     if eff_tool_mode not in {"smart", "all"}:

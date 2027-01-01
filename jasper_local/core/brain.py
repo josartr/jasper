@@ -181,6 +181,8 @@ class JasperBrain:
         self.client = llm_client or LLMClient(
             base_url=self.config.llm_url,
             timeout_sec=self.config.llm_timeout_sec,
+            allow_remote=self.config.allow_remote_llm,
+            api_key=self.config.llm_api_key,
         )
         self.event_bus = event_bus or EventBus()
         self.policy = policy or PolicyEngine(audit_callback=self.memory.registrar_auditoria)

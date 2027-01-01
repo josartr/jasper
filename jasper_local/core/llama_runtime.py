@@ -12,6 +12,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 
+def _is_localhost_url(url: str) -> bool:
+    """Devuelve True si la URL apunta al loopback local."""
+    host = (urlsplit((url or "").strip()).hostname or "").lower()
+    return host in {"localhost", "127.0.0.1", "::1"}
+
+
 def discover_gguf_pair(
     models_dir: Path,
     explicit_model: str = "",
@@ -175,9 +181,13 @@ class LlamaServerManager:
 
     def is_endpoint_reachable(self, timeout: float = 1.5) -> bool:
         base_url = str(getattr(self.config, "llm_url", "http://127.0.0.1:8080")).rstrip("/")
+        headers: dict[str, str] = {"User-Agent": "JASPER-Local-Agent/2.0"}
+        api_key = str(getattr(self.config, "llm_api_key", "") or "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         for path in ("/health", "/v1/models"):
             try:
-                req = urllib.request.Request(f"{base_url}{path}", method="GET")
+                req = urllib.request.Request(f"{base_url}{path}", headers=headers, method="GET")
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     if 200 <= getattr(resp, "status", 200) < 300:
                         return True
@@ -186,6 +196,19 @@ class LlamaServerManager:
         return False
 
     def ensure_started(self, wait_timeout_sec: float = 90.0) -> tuple[bool, str]:
+        base_url = str(getattr(self.config, "llm_url", "http://127.0.0.1:8080")).rstrip("/")
+        if not _is_localhost_url(base_url):
+            if self.is_endpoint_reachable(timeout=5.0):
+                self._last_error = ""
+                return True, f"Conectado a servidor LLM remoto ({base_url})."
+            msg = (
+                f"No se pudo conectar al servidor LLM remoto en {base_url}. "
+                "Verifica que el notebook de Colab siga activo y que "
+                "JASPER_LLM_URL / JASPER_LLM_API_KEY en .env estén actualizados."
+            )
+            self._last_error = msg
+            return False, msg
+
         if self.is_endpoint_reachable(timeout=1.5):
             self._last_error = ""
             return True, "Conectado a servidor LLM local existente."

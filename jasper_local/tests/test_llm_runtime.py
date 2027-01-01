@@ -215,6 +215,44 @@ class LLMRuntimeTests(unittest.TestCase):
         assert match_mac_metal is not None
         self.assertEqual(match_mac_metal[1]["name"], "llama-b13876-bin-macos-arm64.tar.gz")
 
+    def test_remote_llm_client_sends_bearer_and_manager_skips_local_spawn(self) -> None:
+        captured: dict[str, str] = {}
+
+        def _fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["auth"] = req.get_header("Authorization") or ""
+            captured["ua"] = req.get_header("User-agent") or ""
+            return _FakeHTTPResponse([b'{"data":[{"id":"jasper-qwen3-vl"}]}'])
+
+        cli = LLMClient(
+            base_url="https://demo.trycloudflare.com/v1",
+            allow_remote=True,
+            api_key="sk-test",
+            max_retries=0,
+        )
+        self.assertEqual(cli.base_url, "https://demo.trycloudflare.com")
+        with mock.patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen):
+            models = cli.list_models()
+        self.assertEqual(models[0]["name"], "jasper-qwen3-vl")
+        self.assertEqual(captured["auth"], "Bearer sk-test")
+        self.assertIn("JASPER", captured["ua"])
+
+        cfg = JasperConfig(
+            llm_url="https://demo.trycloudflare.com",
+            allow_remote_llm=True,
+            llm_api_key="sk-test",
+        )
+        mgr = LlamaServerManager(cfg)
+        with (
+            mock.patch.object(mgr, "is_endpoint_reachable", return_value=True) as mocked_reach,
+            mock.patch("core.llama_runtime.subprocess.Popen") as mocked_popen,
+        ):
+            ok, msg = mgr.ensure_started()
+        self.assertTrue(ok)
+        self.assertIn("remoto", msg.lower())
+        mocked_reach.assert_called_once()
+        mocked_popen.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

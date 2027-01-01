@@ -8,6 +8,20 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             JasperConfig(llm_url="https://example.com:8080")
 
+    def test_remote_llm_requires_flag_https_and_api_key(self) -> None:
+        with self.assertRaises(ValueError):
+            JasperConfig(llm_url="http://demo.trycloudflare.com", allow_remote_llm=True, llm_api_key="sk-x")
+        with self.assertRaises(ValueError):
+            JasperConfig(llm_url="https://demo.trycloudflare.com", allow_remote_llm=True, llm_api_key="")
+        cfg = JasperConfig(
+            llm_url="https://demo.trycloudflare.com/v1",
+            allow_remote_llm=True,
+            llm_api_key="sk-x",
+        )
+        self.assertEqual(cfg.llm_url, "https://demo.trycloudflare.com")
+        self.assertTrue(cfg.allow_remote_llm)
+        self.assertEqual(cfg.llm_api_key, "sk-x")
+
     def test_accepts_localhost_variants_and_strips_v1(self) -> None:
         for host in ("http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"):
             cfg = JasperConfig(llm_url=host)

@@ -144,6 +144,15 @@ class TrainingPipelineTests(unittest.TestCase):
         for token in ("MODEL_SIZE", "GPU_PRESET", "SAVE_TO_DRIVE", "unsloth_zoo", "--use-rslora"):
             self.assertIn(token, raw)
 
+    def test_serve_colab_notebook_valid_json_structure(self) -> None:
+        nb_path = TRAINING_DIR / "jasper_serve_colab.ipynb"
+        raw = nb_path.read_text(encoding="utf-8")
+        nb = json.loads(raw)
+        self.assertEqual(nb["nbformat"], 4)
+        self.assertGreaterEqual(len(nb["cells"]), 5)
+        for token in ("cloudflared", "llama-server", "JASPER_ALLOW_REMOTE_LLM", "JASPER_LLM_API_KEY"):
+            self.assertIn(token, raw)
+
     def test_dpo_seed_contains_no_fillers_in_chosen(self) -> None:
         lines = (TRAINING_DIR / "dpo_seed.jsonl").read_text(encoding="utf-8").splitlines()
         for line in lines:
