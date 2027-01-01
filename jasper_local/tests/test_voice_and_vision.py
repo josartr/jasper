@@ -137,6 +137,47 @@ class VoiceAndVisionTests(unittest.TestCase):
             self.assertEqual(wf.getframerate(), 22050)
             self.assertEqual(wf.getnframes(), 3)
 
+    def test_piper_prosody_cmd_and_kokoro_detection(self) -> None:
+        sq_default = SpeechQueue()
+        self.assertEqual(sq_default.active_engine, "pyttsx3")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_bin = base / "piper.exe"
+            fake_bin.write_bytes(b"bin")
+            onnx = base / "es_MX-ald-medium.onnx"
+            onnx.write_bytes(b"onnx")
+            (base / "es_MX-ald-medium.onnx.json").write_text("{}", encoding="utf-8")
+
+            sq = SpeechQueue(
+                piper_bin=str(fake_bin),
+                piper_voice_model=str(onnx),
+                piper_length_scale=1.08,
+                piper_noise_scale=0.52,
+                piper_noise_w=0.72,
+                piper_sentence_silence=0.30,
+            )
+            self.assertEqual(sq.active_engine, "piper")
+            cmd = sq._build_piper_cmd(base / "out.wav")
+            self.assertIn("--length_scale", cmd)
+            self.assertIn("1.08", cmd)
+            self.assertIn("--noise_scale", cmd)
+            self.assertIn("0.52", cmd)
+            self.assertIn("--noise_w", cmd)
+            self.assertIn("0.72", cmd)
+            self.assertIn("--sentence_silence", cmd)
+            self.assertIn("0.30", cmd)
+            self.assertNotIn("--speaker", cmd)
+
+            sq_spk = SpeechQueue(
+                piper_bin=str(fake_bin),
+                piper_voice_model=str(onnx),
+                piper_speaker="2",
+            )
+            cmd_spk = sq_spk._build_piper_cmd(base / "out.wav")
+            self.assertIn("--speaker", cmd_spk)
+            self.assertIn("2", cmd_spk)
+
 
 if __name__ == "__main__":
     unittest.main()

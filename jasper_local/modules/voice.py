@@ -1,6 +1,7 @@
 """Módulo de voz offline: faster-whisper (STT), VAD adaptativo, wake word fonético, DSP estilo JARVIS, earcons y presencia."""
 from __future__ import annotations
 
+import importlib.util
 import io
 import logging
 import math
@@ -72,17 +73,17 @@ def split_complete_sentences(buffer: str) -> tuple[list[str], str]:
 def process_jarvis_audio(
     samples: Any,
     sample_rate: int,
-    profile: str = "jarvis",
+    profile: str = "natural",
 ) -> Any:
     """
     Cadena ligera de postprocesado DSP (compatible con numpy.ndarray o list[float]):
-      - `natural`: filtro DC high-pass + normalización pico + fade anti-click.
-      - `crisp`: high-pass (~85 Hz) + realce sutil de presencia vocal + limitador tanh.
-      - `jarvis`: `crisp` + micro-resonancia espacial sutil (14 ms, mezcla 0.07) + fade suave.
+      - `natural`: filtro DC/sub-sónico suave (~35 Hz) + nivelación pico 0.90 + fade anti-click.
+      - `crisp`: high-pass suave (~65 Hz) + claridad ligera + limitador tanh suave.
+      - `jarvis`: high-pass cálido (~60 Hz) + claridad muy ligera + aire de estudio sutil (11 ms, 0.025).
     """
-    prof = (profile or "jarvis").strip().lower()
+    prof = (profile or "natural").strip().lower()
     if prof not in {"jarvis", "natural", "crisp"}:
-        prof = "jarvis"
+        prof = "natural"
 
     is_list = isinstance(samples, (list, tuple))
     if is_list:
@@ -94,8 +95,13 @@ def process_jarvis_audio(
     if n == 0 or sample_rate <= 0:
         return samples
 
-    # 1) High-pass 1er orden (~85 Hz en jarvis/crisp, ~40 Hz en natural) para eliminar rumble/DC
-    cutoff = 40.0 if prof == "natural" else 85.0
+    # 1) High-pass 1er orden suave para eliminar DC/rumble preservando calidez vocal
+    if prof == "natural":
+        cutoff = 35.0
+    elif prof == "crisp":
+        cutoff = 65.0
+    else:
+        cutoff = 60.0
     rc = 1.0 / (2.0 * math.pi * cutoff)
     dt = 1.0 / float(sample_rate)
     alpha = rc / (rc + dt)
@@ -112,32 +118,32 @@ def process_jarvis_audio(
 
     out = hp
 
-    # 2) Realce sutil de presencia vocal (énfasis ligero en transientes/medios-altos)
+    # 2) Realce ligero de claridad vocal (sin sonar áspero ni metálico)
     if prof in {"crisp", "jarvis"}:
-        boost = 0.16 if prof == "crisp" else 0.14
+        boost = 0.07 if prof == "crisp" else 0.05
         emph = [0.0] * n
         emph[0] = out[0]
         for i in range(1, n):
             emph[i] = out[i] + boost * (out[i] - out[i - 1])
         out = emph
 
-    # 3) Micro-resonancia espacial sutil (14 ms delay, wet 0.07) para presencia tipo cabina JARVIS
+    # 3) Aire de estudio muy sutil (11 ms, wet 0.025) para el perfil jarvis
     if prof == "jarvis":
-        delay_samples = max(1, int(sample_rate * 0.014))
-        wet = 0.07
+        delay_samples = max(1, int(sample_rate * 0.011))
+        wet = 0.025
         rev = list(out)
         for i in range(delay_samples, n):
             rev[i] = out[i] + wet * out[i - delay_samples]
         out = rev
 
-    # 4) Compresión/limitador suave y normalización pico segura
+    # 4) Nivelación pico segura / compresión tanh muy suave
     peak = max((abs(x) for x in out), default=0.0)
     if peak > 1e-6:
         if prof == "natural":
-            gain = min(1.5, 0.92 / peak)
-            out = [max(-0.92, min(0.92, x * gain)) for x in out]
+            gain = min(1.4, 0.90 / peak)
+            out = [max(-0.90, min(0.90, x * gain)) for x in out]
         else:
-            drive = 1.35 if prof == "jarvis" else 1.25
+            drive = 1.06 if prof == "jarvis" else 1.10
             norm_scale = 0.92 / max(peak, 1e-6)
             out = [math.tanh(x * norm_scale * drive) / math.tanh(drive) * 0.92 for x in out]
             out = [max(-0.95, min(0.95, x)) for x in out]
@@ -311,21 +317,43 @@ def _play_audio_blocking(samples: Any, sample_rate: int) -> None:
 
 
 class SpeechQueue:
-    """Cola de síntesis TTS en hilo dedicado con DSP estilo JARVIS, earcons e interrupción (barge-in)."""
+    """Cola de síntesis TTS en hilo dedicado con Kokoro-82M / Piper / pyttsx3, DSP e interrupción (barge-in)."""
 
     def __init__(
         self,
         piper_bin: str = "piper",
         piper_voice_model: str = "",
         postprocess: bool = True,
-        voice_profile: str = "jarvis",
+        voice_profile: str = "natural",
         earcons: bool = True,
+        piper_length_scale: float = 1.06,
+        piper_noise_scale: float = 0.55,
+        piper_noise_w: float = 0.75,
+        piper_sentence_silence: float = 0.28,
+        piper_speaker: str = "",
+        kokoro_model_path: str = "",
+        kokoro_voices_path: str = "",
+        kokoro_voice: str = "em_alex",
+        kokoro_lang: str = "es",
+        kokoro_speed: float = 1.0,
     ) -> None:
         self._piper_bin = piper_bin.strip()
         self._piper_voice_model = piper_voice_model.strip()
+        self._piper_length_scale = float(piper_length_scale)
+        self._piper_noise_scale = float(piper_noise_scale)
+        self._piper_noise_w = float(piper_noise_w)
+        self._piper_sentence_silence = float(piper_sentence_silence)
+        self._piper_speaker = str(piper_speaker or "").strip()
+        self._kokoro_model_path = str(kokoro_model_path or "").strip()
+        self._kokoro_voices_path = str(kokoro_voices_path or "").strip()
+        self._kokoro_voice = str(kokoro_voice or "em_alex").strip() or "em_alex"
+        self._kokoro_lang = str(kokoro_lang or "es").strip() or "es"
+        self._kokoro_speed = float(kokoro_speed)
         self._postprocess = bool(postprocess)
-        self._voice_profile = (voice_profile or "jarvis").strip().lower()
+        self._voice_profile = (voice_profile or "natural").strip().lower()
         self._earcons = bool(earcons)
+        self._kokoro_ok = self._check_kokoro()
+        self._kokoro_engine: Any = None
         self._piper_ok = self._check_piper()
         self._pyttsx3_engine: Any = None
         self._queue: queue.Queue[str | None] = queue.Queue()
@@ -338,6 +366,15 @@ class SpeechQueue:
         self._thread = threading.Thread(target=self._worker, daemon=True, name="jasper-tts")
         self._started = False
 
+    def _check_kokoro(self) -> bool:
+        if not self._kokoro_model_path or not self._kokoro_voices_path:
+            return False
+        if not Path(self._kokoro_model_path).is_file():
+            return False
+        if not Path(self._kokoro_voices_path).is_file():
+            return False
+        return importlib.util.find_spec("kokoro_onnx") is not None
+
     def _check_piper(self) -> bool:
         if not self._piper_voice_model:
             return False
@@ -346,6 +383,41 @@ class SpeechQueue:
         if not Path(f"{self._piper_voice_model}.json").is_file():
             return False
         return Path(self._piper_bin).is_file() or shutil.which(self._piper_bin) is not None
+
+    @property
+    def active_engine(self) -> str:
+        if self._kokoro_ok:
+            return "kokoro"
+        if self._piper_ok:
+            return "piper"
+        return "pyttsx3"
+
+    def _build_piper_cmd(self, output_wav: Path) -> list[str]:
+        cmd = [
+            self._piper_bin,
+            "--model",
+            self._piper_voice_model,
+            "--output_file",
+            str(output_wav),
+            "--length_scale",
+            f"{self._piper_length_scale:.2f}",
+            "--noise_scale",
+            f"{self._piper_noise_scale:.2f}",
+            "--noise_w",
+            f"{self._piper_noise_w:.2f}",
+            "--sentence_silence",
+            f"{self._piper_sentence_silence:.2f}",
+        ]
+        if self._piper_speaker:
+            cmd.extend(["--speaker", self._piper_speaker])
+        return cmd
+
+    def _ensure_kokoro(self) -> Any:
+        if self._kokoro_engine is None:
+            from kokoro_onnx import Kokoro  # type: ignore
+
+            self._kokoro_engine = Kokoro(self._kokoro_model_path, self._kokoro_voices_path)
+        return self._kokoro_engine
 
     def _ensure_started(self) -> None:
         if not self._started:
@@ -432,19 +504,31 @@ class SpeechQueue:
             return
         self._speaking_event.set()
         try:
+            if self._kokoro_ok:
+                try:
+                    kokoro = self._ensure_kokoro()
+                    muestras, sr = kokoro.create(
+                        texto,
+                        voice=self._kokoro_voice,
+                        speed=self._kokoro_speed,
+                        lang=self._kokoro_lang,
+                    )
+                    if self._stop_event.is_set():
+                        return
+                    if self._postprocess:
+                        muestras = process_jarvis_audio(muestras, int(sr), profile=self._voice_profile)
+                    _play_audio_blocking(muestras, int(sr))
+                    return
+                except Exception as exc:
+                    logger.warning("Error en Kokoro TTS (%s); usando fallback.", exc)
+
             if self._piper_ok:
                 wav_tmp = Path(tempfile.gettempdir()) / f"jasper_tts_{uuid.uuid4().hex[:10]}.wav"
                 try:
                     piper_path = Path(self._piper_bin)
                     piper_cwd = str(piper_path.resolve().parent) if piper_path.is_file() else None
                     proc = subprocess.run(
-                        [
-                            self._piper_bin,
-                            "--model",
-                            self._piper_voice_model,
-                            "--output_file",
-                            str(wav_tmp),
-                        ],
+                        self._build_piper_cmd(wav_tmp),
                         input=texto.encode("utf-8"),
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.PIPE,
@@ -467,13 +551,13 @@ class SpeechQueue:
                     try:
                         import numpy as np  # type: ignore
 
-                        muestras: Any = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+                        muestras_piper: Any = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
                     except ImportError:
                         count = len(frames) // 2
-                        muestras = [val / 32768.0 for val in struct.unpack(f"<{count}h", frames[: count * 2])]
+                        muestras_piper = [val / 32768.0 for val in struct.unpack(f"<{count}h", frames[: count * 2])]
                     if self._postprocess:
-                        muestras = process_jarvis_audio(muestras, sr, profile=self._voice_profile)
-                    _play_audio_blocking(muestras, sr)
+                        muestras_piper = process_jarvis_audio(muestras_piper, sr, profile=self._voice_profile)
+                    _play_audio_blocking(muestras_piper, sr)
                     return
                 except Exception as exc:
                     logger.warning("Error en Piper TTS (%s); usando fallback pyttsx3.", exc)
@@ -526,6 +610,16 @@ class VoiceInterface:
             postprocess=CONFIG.voice_postprocess,
             voice_profile=CONFIG.voice_profile,
             earcons=CONFIG.voice_earcons,
+            piper_length_scale=CONFIG.piper_length_scale,
+            piper_noise_scale=CONFIG.piper_noise_scale,
+            piper_noise_w=CONFIG.piper_noise_w,
+            piper_sentence_silence=CONFIG.piper_sentence_silence,
+            piper_speaker=CONFIG.piper_speaker,
+            kokoro_model_path=CONFIG.kokoro_model_path,
+            kokoro_voices_path=CONFIG.kokoro_voices_path,
+            kokoro_voice=CONFIG.kokoro_voice,
+            kokoro_lang=CONFIG.kokoro_lang,
+            kokoro_speed=CONFIG.kokoro_speed,
         )
 
     def _ensure_whisper(self) -> Any:

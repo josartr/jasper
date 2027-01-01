@@ -166,6 +166,16 @@ class JasperConfig(BaseModel):
     audio_record_seconds: int = Field(default=12, ge=1, le=60)
     piper_bin: str = Field(default="piper")
     piper_voice_model: str = Field(default="")
+    piper_length_scale: float = Field(default=1.06, ge=0.5, le=2.0)
+    piper_noise_scale: float = Field(default=0.55, ge=0.0, le=1.5)
+    piper_noise_w: float = Field(default=0.75, ge=0.0, le=1.5)
+    piper_sentence_silence: float = Field(default=0.28, ge=0.0, le=2.0)
+    piper_speaker: str = Field(default="")
+    kokoro_model_path: str = Field(default="")
+    kokoro_voices_path: str = Field(default="")
+    kokoro_voice: str = Field(default="em_alex")
+    kokoro_lang: str = Field(default="es")
+    kokoro_speed: float = Field(default=1.0, ge=0.5, le=2.0)
     voice_wake_word: str = Field(default="jasper")
     voice_hands_free: bool = Field(default=False)
     voice_barge_in: bool = Field(default=True)
@@ -194,7 +204,7 @@ class JasperConfig(BaseModel):
 
     # Postprocesado de voz DSP y presencia contextual
     voice_postprocess: bool = Field(default=True)
-    voice_profile: str = Field(default="jarvis")
+    voice_profile: str = Field(default="natural")
     voice_earcons: bool = Field(default=True)
     presence_enabled: bool = Field(default=True)
     presence_speak_alerts: bool = Field(default=True)
@@ -205,7 +215,7 @@ class JasperConfig(BaseModel):
     @field_validator("voice_profile")
     @classmethod
     def _validate_voice_profile(cls, value: str) -> str:
-        cleaned = (value or "jarvis").strip().lower()
+        cleaned = (value or "natural").strip().lower()
         if cleaned not in {"jarvis", "natural", "crisp"}:
             raise ValueError('JASPER_VOICE_PROFILE debe ser "jarvis", "natural" o "crisp".')
         return cleaned
@@ -327,6 +337,16 @@ def load_config() -> JasperConfig:
         audio_record_seconds=_env_int("AUDIO_RECORD_SECONDS", 12),
         piper_bin=os.getenv("PIPER_BIN", "piper"),
         piper_voice_model=os.getenv("PIPER_VOICE_MODEL", ""),
+        piper_length_scale=_env_float("PIPER_LENGTH_SCALE", 1.06),
+        piper_noise_scale=_env_float("PIPER_NOISE_SCALE", 0.55),
+        piper_noise_w=_env_float("PIPER_NOISE_W", 0.75),
+        piper_sentence_silence=_env_float("PIPER_SENTENCE_SILENCE", 0.28),
+        piper_speaker=os.getenv("PIPER_SPEAKER", "").strip(),
+        kokoro_model_path=os.getenv("KOKORO_MODEL_PATH", "").strip(),
+        kokoro_voices_path=os.getenv("KOKORO_VOICES_PATH", "").strip(),
+        kokoro_voice=os.getenv("KOKORO_VOICE", "em_alex").strip() or "em_alex",
+        kokoro_lang=os.getenv("KOKORO_LANG", "es").strip() or "es",
+        kokoro_speed=_env_float("KOKORO_SPEED", 1.0),
         voice_wake_word=os.getenv("JASPER_WAKE_WORD", "jasper").strip().lower() or "jasper",
         voice_hands_free=_env_bool("JASPER_VOICE_HANDS_FREE", False),
         voice_barge_in=_env_bool("JASPER_VOICE_BARGE_IN", True),
@@ -347,7 +367,7 @@ def load_config() -> JasperConfig:
         home_assistant_token=os.getenv("JASPER_HOME_ASSISTANT_TOKEN", "").strip(),
         home_confirm_all=_env_bool("JASPER_HOME_CONFIRM_ALL", False),
         voice_postprocess=_env_bool("JASPER_VOICE_POSTPROCESS", True),
-        voice_profile=os.getenv("JASPER_VOICE_PROFILE", "jarvis").strip().lower() or "jarvis",
+        voice_profile=os.getenv("JASPER_VOICE_PROFILE", "natural").strip().lower() or "natural",
         voice_earcons=_env_bool("JASPER_VOICE_EARCONS", True),
         presence_enabled=_env_bool("JASPER_PRESENCE_ENABLED", True),
         presence_speak_alerts=_env_bool("JASPER_PRESENCE_SPEAK_ALERTS", True),
