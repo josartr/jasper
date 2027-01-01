@@ -176,6 +176,59 @@ class LifeToolsTests(unittest.TestCase):
             finally:
                 mem.cerrar()
 
+    def test_ics_directory_and_yearly_recurrence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cal_dir = root / "calendars"
+            cal_dir.mkdir()
+            main_ics = cal_dir / "main.ics"
+            bday_ics = cal_dir / "Birthdays.ics"
+
+            now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+            today_stamp = now_utc.strftime("%Y%m%dT%H%M%SZ")
+            bday_origin = now_utc.replace(year=2020).strftime("%Y%m%d")
+
+            main_ics.write_text(
+                f"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:m1\nDTSTART:{today_stamp}\nSUMMARY:Reunión Principal\nEND:VEVENT\nEND:VCALENDAR\n",
+                encoding="utf-8",
+            )
+            bday_ics.write_text(
+                f"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:b1\nDTSTART;VALUE=DATE:{bday_origin}\nRRULE:FREQ=YEARLY\nSUMMARY:Cumpleaños Ana\nEND:VEVENT\nEND:VCALENDAR\n",
+                encoding="utf-8",
+            )
+
+            reg = ToolRegistry()
+            register_life_tools(reg)
+            handler = reg.get("gestionar_agenda").handler
+
+            # Carpeta con ambos .ics
+            cfg_dir = JasperConfig(db_path=root / "m1.db", workspace_dir=root / "ws", calendar_ics_path=str(cal_dir))
+            mem1 = JasperMemory(cfg_dir.db_path)
+            try:
+                ctx1 = ToolContext(session_id="icsdir", policy=PolicyEngine(), memory=mem1, config=cfg_dir)
+                today1 = json.loads(handler({"accion": "hoy"}, ctx1))
+                titles1 = {e["title"] for e in today1["eventos"]}
+                self.assertIn("Reunión Principal", titles1)
+                self.assertIn("Cumpleaños Ana", titles1)
+            finally:
+                mem1.cerrar()
+
+            # Rutas separadas por ';'
+            cfg_semi = JasperConfig(
+                db_path=root / "m2.db",
+                workspace_dir=root / "ws",
+                calendar_ics_path=f"{main_ics};{bday_ics}",
+            )
+            mem2 = JasperMemory(cfg_semi.db_path)
+            try:
+                ctx2 = ToolContext(session_id="icssemi", policy=PolicyEngine(), memory=mem2, config=cfg_semi)
+                today2 = json.loads(handler({"accion": "hoy"}, ctx2))
+                titles2 = {e["title"] for e in today2["eventos"]}
+                self.assertIn("Reunión Principal", titles2)
+                self.assertIn("Cumpleaños Ana", titles2)
+            finally:
+                mem2.cerrar()
+
     def test_email_imap_pending_search_read_sanitization_and_smtp_confirmation(self) -> None:
         msg1 = email.message.EmailMessage()
         msg1["From"] = "facturacion@luz.local"

@@ -182,19 +182,37 @@ def parse_ics_events(ics_text: str, start_utc: datetime, end_utc: datetime) -> l
         if line.upper() == "END:VEVENT":
             if in_event:
                 dt_start = _parse_ics_datetime(cur.get("DTSTART", ""))
-                if dt_start is not None and s_bound <= dt_start <= e_bound:
+                if dt_start is not None:
                     dt_end = _parse_ics_datetime(cur.get("DTEND", ""))
-                    events.append(
-                        {
-                            "id": cur.get("UID") or f"ics-{len(events) + 1}",
-                            "title": _unescape_ics_text(cur.get("SUMMARY", "(Sin título)")),
-                            "start_at": dt_start.replace(microsecond=0).isoformat(),
-                            "end_at": dt_end.replace(microsecond=0).isoformat() if dt_end else "",
-                            "location": _unescape_ics_text(cur.get("LOCATION", "")),
-                            "notes": _unescape_ics_text(cur.get("DESCRIPTION", "")),
-                            "source": "ics",
-                        }
-                    )
+                    delta = (dt_end - dt_start) if (dt_end is not None and dt_end >= dt_start) else None
+                    rrule = cur.get("RRULE", "").upper()
+                    occ_starts: list[datetime] = []
+                    if "FREQ=YEARLY" in rrule:
+                        for year in range(max(dt_start.year, s_bound.year), e_bound.year + 1):
+                            try:
+                                cand = dt_start.replace(year=year)
+                            except ValueError:
+                                cand = dt_start.replace(year=year, month=2, day=28)
+                            if cand >= dt_start and s_bound <= cand <= e_bound:
+                                occ_starts.append(cand)
+                    elif s_bound <= dt_start <= e_bound:
+                        occ_starts.append(dt_start)
+
+                    base_uid = cur.get("UID") or f"ics-{len(events) + 1}"
+                    for occ in occ_starts:
+                        occ_end = (occ + delta) if delta is not None else None
+                        ev_id = f"{base_uid}-{occ.year}" if "FREQ=YEARLY" in rrule else base_uid
+                        events.append(
+                            {
+                                "id": ev_id,
+                                "title": _unescape_ics_text(cur.get("SUMMARY", "(Sin título)")),
+                                "start_at": occ.replace(microsecond=0).isoformat(),
+                                "end_at": occ_end.replace(microsecond=0).isoformat() if occ_end else "",
+                                "location": _unescape_ics_text(cur.get("LOCATION", "")),
+                                "notes": _unescape_ics_text(cur.get("DESCRIPTION", "")),
+                                "source": "ics",
+                            }
+                        )
             in_event = False
             cur = {}
             continue
@@ -202,7 +220,7 @@ def parse_ics_events(ics_text: str, start_utc: datetime, end_utc: datetime) -> l
             continue
         key_part, val_part = line.split(":", 1)
         prop_name = key_part.split(";", 1)[0].strip().upper()
-        if prop_name in {"UID", "DTSTART", "DTEND", "SUMMARY", "LOCATION", "DESCRIPTION"}:
+        if prop_name in {"UID", "DTSTART", "DTEND", "SUMMARY", "LOCATION", "DESCRIPTION", "RRULE"}:
             cur[prop_name] = val_part.strip()
 
     events.sort(key=lambda item: item["start_at"])
@@ -213,13 +231,37 @@ def _load_ics_events(ctx: ToolContext, start_utc: datetime, end_utc: datetime) -
     ics_raw = str(getattr(ctx.config, "calendar_ics_path", "") or "").strip() if ctx.config else ""
     if not ics_raw:
         return []
-    ics_path = Path(ics_raw)
-    if not ics_path.is_file():
-        return []
-    try:
-        return parse_ics_events(ics_path.read_text(encoding="utf-8", errors="replace"), start_utc, end_utc)
-    except OSError:
-        return []
+    base_dir = Path(__file__).resolve().parents[1]
+    files: list[Path] = []
+    for entry in ics_raw.split(";"):
+        raw = entry.strip()
+        if not raw:
+            continue
+        cand = Path(raw)
+        if not cand.is_absolute() and not cand.exists():
+            rel_cand = base_dir / cand
+            if rel_cand.exists():
+                cand = rel_cand
+        if cand.is_dir():
+            files.extend(sorted(p for p in cand.glob("*.ics") if p.is_file()))
+        elif cand.is_file():
+            files.append(cand)
+
+    events: list[dict[str, Any]] = []
+    seen: set[Path] = set()
+    for fpath in files:
+        resolved = fpath.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        try:
+            events.extend(
+                parse_ics_events(fpath.read_text(encoding="utf-8", errors="replace"), start_utc, end_utc)
+            )
+        except OSError:
+            continue
+    events.sort(key=lambda item: item["start_at"])
+    return events
 
 
 def _extract_imap_rfc822(fetch_data: Any) -> bytes | None:

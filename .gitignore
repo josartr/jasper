@@ -20,4 +20,6 @@ jasper_local/training/evaluation_results.json
 jasper_local/training/runtime_config.json
 jasper_local/training/Modelfile
 jasper_local/jasper_*_out*/
+jasper_local/calendars/
+*.ics
 .DS_Store
