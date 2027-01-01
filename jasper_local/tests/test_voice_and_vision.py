@@ -16,6 +16,7 @@ from modules.voice import (
     clean_text_for_tts,
     is_quiet_hours,
     match_wake_word,
+    parse_voice_blend,
     process_jarvis_audio,
     split_complete_sentences,
     synthesize_earcon,
@@ -47,7 +48,18 @@ class VoiceAndVisionTests(unittest.TestCase):
         self.assertIn("45 por ciento", norm)
         self.assertIn("24 gigabytes", norm)
         self.assertIn("12 milisegundos", norm)
+        self.assertIn("ce pe u", norm)
         self.assertNotIn("✅", norm)
+
+        phon = clean_text_for_tts("Wi-Fi listo, Python y Docker OK en localhost, GitHub JSON SQL")
+        self.assertIn("uai fai", phon)
+        self.assertIn("Páiton", phon)
+        self.assertIn("Dóker", phon)
+        self.assertIn("okey", phon)
+        self.assertIn("lócal jost", phon)
+        self.assertIn("Guit Hab", phon)
+        self.assertIn("yeison", phon)
+        self.assertIn("ese cu ele", phon)
 
     def test_jarvis_dsp_earcons_and_wake_word(self) -> None:
         sr = 22050
@@ -100,19 +112,65 @@ class VoiceAndVisionTests(unittest.TestCase):
 
     def test_speech_queue_wait_idle_waits_for_worker_completion(self) -> None:
         sq = SpeechQueue(earcons=False)
-        spoken: list[str] = []
+        synthesized: list[str] = []
+        played: list[str] = []
 
-        def fake_speak(texto: str) -> None:
-            time.sleep(0.06)
-            spoken.append(texto)
+        def fake_synth(texto: str):
+            time.sleep(0.03)
+            synthesized.append(texto)
+            return ([0.0, 0.1, 0.0], 22050)
 
-        sq._speak_once = fake_speak  # type: ignore[method-assign]
+        def fake_play(item) -> None:
+            time.sleep(0.04)
+            played.append(synthesized[len(played)])
+
+        sq._synthesize_audio = fake_synth  # type: ignore[method-assign]
+        sq._play_item = fake_play  # type: ignore[method-assign]
         try:
-            sq.enqueue("Sistemas nominales")
+            sq.enqueue("Primera oración.")
+            sq.enqueue("Segunda oración.")
             sq.wait_idle(timeout=2.0)
         finally:
             sq.close()
-        self.assertEqual(spoken, ["Sistemas nominales"])
+        self.assertEqual(synthesized, ["Primera oración.", "Segunda oración."])
+        self.assertEqual(played, ["Primera oración.", "Segunda oración."])
+
+    def test_parse_voice_blend_and_kokoro_blend_resolution(self) -> None:
+        self.assertEqual(parse_voice_blend(""), [])
+        self.assertEqual(parse_voice_blend("em_alex"), [("em_alex", 1.0)])
+        self.assertEqual(
+            parse_voice_blend("em_alex+em_santa"),
+            [("em_alex", 0.5), ("em_santa", 0.5)],
+        )
+        weighted = parse_voice_blend("em_alex:0.72,bm_george:0.28")
+        self.assertEqual(len(weighted), 2)
+        self.assertAlmostEqual(weighted[0][1], 0.72)
+        self.assertAlmostEqual(weighted[1][1], 0.28)
+        self.assertEqual(parse_voice_blend("em_alex:0.8,bm_george:0"), [("em_alex", 1.0)])
+        self.assertEqual(
+            parse_voice_blend("em_alex:0,bm_george:-1"),
+            [("em_alex", 0.5), ("bm_george", 0.5)],
+        )
+
+        class _FakeKokoro:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get_voice_style(self, name: str):
+                self.calls += 1
+                return [1.0, 0.0] if name == "em_alex" else [0.0, 1.0]
+
+        sq = SpeechQueue(earcons=False)
+        fake = _FakeKokoro()
+        self.assertEqual(sq._resolve_kokoro_voice(fake, "em_alex"), "em_alex")
+        self.assertEqual(fake.calls, 0)
+
+        vec1 = sq._resolve_kokoro_voice(fake, "em_alex:0.75,bm_george:0.25")
+        vec2 = sq._resolve_kokoro_voice(fake, "em_alex:0.75,bm_george:0.25")
+        self.assertAlmostEqual(vec1[0], 0.75)
+        self.assertAlmostEqual(vec1[1], 0.25)
+        self.assertEqual(vec1, vec2)
+        self.assertEqual(fake.calls, 2)  # segunda llamada vino de caché
 
     def test_check_piper_requires_onnx_json_and_wav_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

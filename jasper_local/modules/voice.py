@@ -1,6 +1,7 @@
 """Módulo de voz offline: faster-whisper (STT), VAD adaptativo, wake word fonético, DSP estilo JARVIS, earcons y presencia."""
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import io
 import logging
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unicodedata
 import uuid
 import wave
@@ -29,6 +31,24 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+(?=[A-ZÁÉÍÓÚÑ0-9\[¡¿\"
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
 _DEFAULT_WAKE_VARIANTS = ("jasper", "yasper", "hasper", "jaspers", "yaspers")
 
+_SPANISH_PHONETIC_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bWi-?Fi\b", re.IGNORECASE), "uai fai"),
+    (re.compile(r"\bGitHub\b", re.IGNORECASE), "Guit Hab"),
+    (re.compile(r"\bPython\b", re.IGNORECASE), "Páiton"),
+    (re.compile(r"\bDocker\b", re.IGNORECASE), "Dóker"),
+    (re.compile(r"\bGit\b", re.IGNORECASE), "Guit"),
+    (re.compile(r"\blocalhost\b", re.IGNORECASE), "lócal jost"),
+    (re.compile(r"\bJSON\b", re.IGNORECASE), "yeison"),
+    (re.compile(r"\bCPU\b", re.IGNORECASE), "ce pe u"),
+    (re.compile(r"\bGPU\b", re.IGNORECASE), "ge pe u"),
+    (re.compile(r"\bSSD\b", re.IGNORECASE), "ese ese de"),
+    (re.compile(r"\bSSH\b", re.IGNORECASE), "ese ese hache"),
+    (re.compile(r"\bURL\b", re.IGNORECASE), "u erre ele"),
+    (re.compile(r"\bSQL\b", re.IGNORECASE), "ese cu ele"),
+    (re.compile(r"\bAPI\b", re.IGNORECASE), "api"),
+    (re.compile(r"\bOK\b", re.IGNORECASE), "okey"),
+)
+
 
 def _strip_accents(text: str) -> str:
     nfd = unicodedata.normalize("NFD", text or "")
@@ -36,7 +56,7 @@ def _strip_accents(text: str) -> str:
 
 
 def clean_text_for_tts(texto: str, max_chars: int = 1600) -> str:
-    """Limpia markdown, emojis y normaliza unidades/siglas técnicas para locución natural en español."""
+    """Limpia markdown, emojis y normaliza unidades/siglas y fonética técnica para locución natural en español."""
     limpio = re.sub(r"```[\s\S]*?```", " Código disponible en consola. ", texto or "")
     limpio = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", limpio)
     limpio = _EMOJI_RE.sub("", limpio)
@@ -48,8 +68,54 @@ def clean_text_for_tts(texto: str, max_chars: int = 1600) -> str:
     limpio = re.sub(r"\b(\d+(?:[.,]\d+)?)\s*MB\b", r"\1 megabytes", limpio)
     limpio = re.sub(r"\b(\d+(?:[.,]\d+)?)\s*ms\b", r"\1 milisegundos", limpio)
     limpio = re.sub(r"[#*_`>\[\]]", "", limpio)
+    for pattern, repl in _SPANISH_PHONETIC_RULES:
+        limpio = pattern.sub(repl, limpio)
     limpio = re.sub(r"\s+", " ", limpio).strip()
     return limpio[:max_chars]
+
+
+def parse_voice_blend(spec: str) -> list[tuple[str, float]]:
+    """
+    Parsea una especificación de voz o mezcla (voice blending) para Kokoro-82M.
+    Soporta:
+      - `"em_alex"` -> `[("em_alex", 1.0)]`
+      - `"em_alex:0.72,bm_george:0.28"` -> pesos normalizados a suma 1.0
+      - `"em_alex+em_santa"` -> pesos iguales `[("em_alex", 0.5), ("em_santa", 0.5)]`
+    """
+    raw = (spec or "").strip()
+    if not raw:
+        return []
+    tokens = [t.strip() for t in re.split(r"[,+]", raw) if t.strip()]
+    weighted: list[tuple[str, float]] = []
+    all_names: list[str] = []
+    for tok in tokens:
+        if ":" in tok:
+            name_part, weight_part = tok.split(":", 1)
+            name = name_part.strip()
+            if not name:
+                continue
+            all_names.append(name)
+            try:
+                weight = float(weight_part.strip())
+            except ValueError:
+                continue
+            if math.isfinite(weight) and weight > 0.0:
+                weighted.append((name, weight))
+        else:
+            all_names.append(tok)
+            weighted.append((tok, 1.0))
+
+    if not all_names:
+        return []
+    if not weighted:
+        eq = 1.0 / float(len(all_names))
+        return [(name, eq) for name in all_names]
+
+    total = sum(w for _, w in weighted)
+    if total <= 0.0:
+        eq = 1.0 / float(len(all_names))
+        return [(name, eq) for name in all_names]
+    return [(name, w / total) for name, w in weighted]
 
 
 def split_complete_sentences(buffer: str) -> tuple[list[str], str]:
@@ -76,42 +142,38 @@ def process_jarvis_audio(
     profile: str = "natural",
 ) -> Any:
     """
-    Cadena ligera de postprocesado DSP (compatible con numpy.ndarray o list[float]):
-      - `natural`: filtro DC/sub-sónico suave (~35 Hz) + nivelación pico 0.90 + fade anti-click.
-      - `crisp`: high-pass suave (~65 Hz) + claridad ligera + limitador tanh suave.
-      - `jarvis`: high-pass cálido (~60 Hz) + claridad muy ligera + aire de estudio sutil (11 ms, 0.025).
+    Cadena de postprocesado DSP cálida de estudio (compatible con numpy.ndarray o list[float]):
+      - `natural`: HP ~35 Hz + LP suave ~7.8 kHz (de-harshing) + nivelación RMS + fades suaves.
+      - `crisp`: HP ~65 Hz + claridad ligera + nivelación RMS + limitador tanh suave.
+      - `jarvis`: HP ~60 Hz + claridad muy ligera + LP ~8.5 kHz + aire sutil (11 ms, 0.025) + RMS + tanh.
     """
     prof = (profile or "natural").strip().lower()
     if prof not in {"jarvis", "natural", "crisp"}:
         prof = "natural"
 
     is_list = isinstance(samples, (list, tuple))
-    if is_list:
-        data = [float(x) for x in samples]
-        n = len(data)
-    else:
-        data = [float(x) for x in samples]
-        n = len(data)
+    data = [float(x) for x in samples]
+    n = len(data)
     if n == 0 or sample_rate <= 0:
         return samples
 
     # 1) High-pass 1er orden suave para eliminar DC/rumble preservando calidez vocal
     if prof == "natural":
-        cutoff = 35.0
+        cutoff_hp = 35.0
     elif prof == "crisp":
-        cutoff = 65.0
+        cutoff_hp = 65.0
     else:
-        cutoff = 60.0
-    rc = 1.0 / (2.0 * math.pi * cutoff)
+        cutoff_hp = 60.0
     dt = 1.0 / float(sample_rate)
-    alpha = rc / (rc + dt)
+    rc_hp = 1.0 / (2.0 * math.pi * cutoff_hp)
+    alpha_hp = rc_hp / (rc_hp + dt)
     hp = [0.0] * n
     prev_x = data[0]
     prev_y = 0.0
     hp[0] = 0.0
     for i in range(1, n):
         x = data[i]
-        y = alpha * (prev_y + x - prev_x)
+        y = alpha_hp * (prev_y + x - prev_x)
         hp[i] = y
         prev_x = x
         prev_y = y
@@ -127,7 +189,20 @@ def process_jarvis_audio(
             emph[i] = out[i] + boost * (out[i] - out[i - 1])
         out = emph
 
-    # 3) Aire de estudio muy sutil (11 ms, wet 0.025) para el perfil jarvis
+    # 3) Low-pass 1er orden suave para atenuar sibilancia/grano int8 en agudos altos
+    cutoff_lp = 7800.0 if prof == "natural" else (8500.0 if prof == "jarvis" else 0.0)
+    if cutoff_lp > 0.0 and cutoff_lp < (sample_rate * 0.45):
+        rc_lp = 1.0 / (2.0 * math.pi * cutoff_lp)
+        alpha_lp = dt / (rc_lp + dt)
+        lp = [0.0] * n
+        lp[0] = out[0]
+        prev_lp = out[0]
+        for i in range(1, n):
+            prev_lp = prev_lp + alpha_lp * (out[i] - prev_lp)
+            lp[i] = prev_lp
+        out = lp
+
+    # 4) Aire de estudio muy sutil (11 ms, wet 0.025) para el perfil jarvis
     if prof == "jarvis":
         delay_samples = max(1, int(sample_rate * 0.011))
         wet = 0.025
@@ -136,34 +211,60 @@ def process_jarvis_audio(
             rev[i] = out[i] + wet * out[i - delay_samples]
         out = rev
 
-    # 4) Nivelación pico segura / compresión tanh muy suave
+    # 5) Nivelación RMS suave + techo de pico seguro / compresión tanh muy leve
+    target_rms = 0.14
+    peak_ceiling = 0.90 if prof == "natural" else 0.92
+    fade_in_n = min(n // 2, max(1, int(sample_rate * 0.010)))
+    fade_out_n = min(n - fade_in_n, max(1, int(sample_rate * 0.014)))
+
+    if not is_list:
+        try:
+            import numpy as np  # type: ignore
+
+            arr = np.asarray(out, dtype=np.float32)
+            peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+            if peak > 1e-6:
+                rms = float(np.sqrt(np.mean(np.square(arr))))
+                rms_gain = min(2.0, target_rms / rms) if rms > 1e-6 else 1.0
+                scale = min(rms_gain, peak_ceiling / peak)
+                if prof == "natural":
+                    arr = np.clip(arr * scale, -peak_ceiling, peak_ceiling)
+                else:
+                    drive = 1.06 if prof == "jarvis" else 1.10
+                    arr = np.tanh(arr * scale * drive) / math.tanh(drive) * peak_ceiling
+                    arr = np.clip(arr, -0.95, 0.95)
+            if fade_in_n > 0:
+                arr[:fade_in_n] *= np.linspace(0.0, 1.0, fade_in_n, dtype=np.float32)
+            if fade_out_n > 0:
+                arr[-fade_out_n:] *= np.linspace(1.0, 0.0, fade_out_n, dtype=np.float32)
+            return arr.astype(np.float32, copy=False)
+        except ImportError:
+            pass
+
     peak = max((abs(x) for x in out), default=0.0)
     if peak > 1e-6:
+        rms = math.sqrt(sum(x * x for x in out) / float(n))
+        rms_gain = min(2.0, target_rms / rms) if rms > 1e-6 else 1.0
+        scale = min(rms_gain, peak_ceiling / peak)
         if prof == "natural":
-            gain = min(1.4, 0.90 / peak)
-            out = [max(-0.90, min(0.90, x * gain)) for x in out]
+            out = [max(-peak_ceiling, min(peak_ceiling, x * scale)) for x in out]
         else:
             drive = 1.06 if prof == "jarvis" else 1.10
-            norm_scale = 0.92 / max(peak, 1e-6)
-            out = [math.tanh(x * norm_scale * drive) / math.tanh(drive) * 0.92 for x in out]
-            out = [max(-0.95, min(0.95, x)) for x in out]
+            norm_tanh = math.tanh(drive)
+            out = [
+                max(-0.95, min(0.95, math.tanh(x * scale * drive) / norm_tanh * peak_ceiling))
+                for x in out
+            ]
 
-    # 5) Fade-in / fade-out corto anti-click
-    fade_ms = 0.008 if prof == "jarvis" else 0.006
-    fade_n = min(n // 2, max(1, int(sample_rate * fade_ms)))
-    for i in range(fade_n):
-        w = i / float(fade_n)
-        out[i] *= w
-        out[n - 1 - i] *= w
+    # 6) Fade-in (10 ms) / fade-out (14 ms) suave para eliminar cortes bruscos
+    for i in range(fade_in_n):
+        out[i] *= i / float(fade_in_n)
+    for i in range(fade_out_n):
+        out[n - 1 - i] *= i / float(fade_out_n)
 
     if is_list:
         return out
-    try:
-        import numpy as np  # type: ignore
-
-        return np.asarray(out, dtype=np.float32)
-    except ImportError:
-        return out
+    return out
 
 
 def synthesize_earcon(kind: str, sample_rate: int = 22050) -> list[float]:
@@ -317,7 +418,7 @@ def _play_audio_blocking(samples: Any, sample_rate: int) -> None:
 
 
 class SpeechQueue:
-    """Cola de síntesis TTS en hilo dedicado con Kokoro-82M / Piper / pyttsx3, DSP e interrupción (barge-in)."""
+    """Cola de síntesis TTS en pipeline de 2 etapas (pre-síntesis + reproducción sin cortes) con Kokoro-82M / Piper / pyttsx3."""
 
     def __init__(
         self,
@@ -354,17 +455,26 @@ class SpeechQueue:
         self._earcons = bool(earcons)
         self._kokoro_ok = self._check_kokoro()
         self._kokoro_engine: Any = None
+        self._kokoro_voice_cache: dict[str, Any] = {}
         self._piper_ok = self._check_piper()
         self._pyttsx3_engine: Any = None
         self._queue: queue.Queue[str | None] = queue.Queue()
+        self._play_queue: queue.Queue[tuple[str, Any, int] | None] = queue.Queue(maxsize=3)
         self._stop_event = threading.Event()
         self._speaking_event = threading.Event()
         self._state_lock = threading.Lock()
         self._pending_items = 0
         self._idle_event = threading.Event()
         self._idle_event.set()
-        self._thread = threading.Thread(target=self._worker, daemon=True, name="jasper-tts")
+        self._thread = threading.Thread(target=self._worker, daemon=True, name="jasper-tts-synth")
+        self._play_thread = threading.Thread(target=self._play_worker, daemon=True, name="jasper-tts-play")
         self._started = False
+
+    def _decrement_pending(self, count: int = 1) -> None:
+        with self._state_lock:
+            self._pending_items = max(0, self._pending_items - count)
+            if self._pending_items == 0 and not self._speaking_event.is_set():
+                self._idle_event.set()
 
     def _check_kokoro(self) -> bool:
         if not self._kokoro_model_path or not self._kokoro_voices_path:
@@ -419,9 +529,36 @@ class SpeechQueue:
             self._kokoro_engine = Kokoro(self._kokoro_model_path, self._kokoro_voices_path)
         return self._kokoro_engine
 
+    def _resolve_kokoro_voice(self, kokoro: Any, voice_spec: str) -> Any:
+        parts = parse_voice_blend(voice_spec)
+        if not parts:
+            return voice_spec
+        if len(parts) == 1:
+            return parts[0][0]
+        cache_key = ",".join(f"{name}:{w:.4f}" for name, w in parts)
+        if cache_key in self._kokoro_voice_cache:
+            return self._kokoro_voice_cache[cache_key]
+
+        blended: Any = None
+        for name, weight in parts:
+            style = kokoro.get_voice_style(name)
+            if blended is None:
+                if isinstance(style, (list, tuple)):
+                    blended = [float(x) * weight for x in style]
+                else:
+                    blended = style * weight
+            else:
+                if isinstance(blended, list):
+                    blended = [b + float(x) * weight for b, x in zip(blended, style)]
+                else:
+                    blended = blended + (style * weight)
+        self._kokoro_voice_cache[cache_key] = blended
+        return blended
+
     def _ensure_started(self) -> None:
         if not self._started:
             self._thread.start()
+            self._play_thread.start()
             self._started = True
 
     def _ensure_pyttsx3(self) -> Any:
@@ -454,28 +591,26 @@ class SpeechQueue:
         cleaned = clean_text_for_tts(text)
         if not cleaned:
             return
+        self._stop_event.clear()
         with self._state_lock:
             self._pending_items += 1
             self._idle_event.clear()
         self._ensure_started()
-        self._stop_event.clear()
         self._queue.put(cleaned)
 
     def interrupt(self) -> None:
-        """Detiene la reproducción actual y vacía la cola (barge-in)."""
+        """Detiene la reproducción actual y vacía ambas colas del pipeline (barge-in)."""
         self._stop_event.set()
         drained = 0
-        while True:
-            try:
-                item = self._queue.get_nowait()
-                if item is not None:
-                    drained += 1
-            except queue.Empty:
-                break
-        with self._state_lock:
-            self._pending_items = max(0, self._pending_items - drained)
-            if self._pending_items == 0 and not self._speaking_event.is_set():
-                self._idle_event.set()
+        for q in (self._queue, self._play_queue):
+            while True:
+                try:
+                    item = q.get_nowait()
+                    if item is not None:
+                        drained += 1
+                except queue.Empty:
+                    break
+        self._decrement_pending(drained)
         try:
             import sounddevice as sd  # type: ignore
 
@@ -499,80 +634,92 @@ class SpeechQueue:
     def wait_idle(self, timeout: float = 30.0) -> None:
         self._idle_event.wait(timeout=timeout)
 
+    def _synthesize_audio(self, texto: str) -> tuple[Any, int] | None:
+        """Sintetiza PCM + DSP vía Kokoro-82M o Piper; devuelve None para fallback a pyttsx3."""
+        if self._kokoro_ok:
+            try:
+                kokoro = self._ensure_kokoro()
+                resolved_voice = self._resolve_kokoro_voice(kokoro, self._kokoro_voice)
+                muestras, sr = kokoro.create(
+                    texto,
+                    voice=resolved_voice,
+                    speed=self._kokoro_speed,
+                    lang=self._kokoro_lang,
+                )
+                if self._postprocess:
+                    muestras = process_jarvis_audio(muestras, int(sr), profile=self._voice_profile)
+                return muestras, int(sr)
+            except Exception as exc:
+                logger.warning("Error en Kokoro TTS (%s); usando fallback.", exc)
+
+        if self._piper_ok:
+            wav_tmp = Path(tempfile.gettempdir()) / f"jasper_tts_{uuid.uuid4().hex[:10]}.wav"
+            try:
+                piper_path = Path(self._piper_bin)
+                piper_cwd = str(piper_path.resolve().parent) if piper_path.is_file() else None
+                proc = subprocess.run(
+                    self._build_piper_cmd(wav_tmp),
+                    input=texto.encode("utf-8"),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    cwd=piper_cwd,
+                    check=False,
+                    shell=False,
+                    timeout=25,
+                )
+                if proc.returncode != 0:
+                    err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(err_msg or f"exit {proc.returncode}")
+                if not wav_tmp.is_file() or wav_tmp.stat().st_size <= 44:
+                    raise RuntimeError("Piper generó un archivo WAV vacío o inválido.")
+                with wave.open(str(wav_tmp), "rb") as wf:
+                    sr = wf.getframerate()
+                    nframes = wf.getnframes()
+                    frames = wf.readframes(nframes)
+                try:
+                    import numpy as np  # type: ignore
+
+                    muestras_piper: Any = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+                except ImportError:
+                    count = len(frames) // 2
+                    muestras_piper = [val / 32768.0 for val in struct.unpack(f"<{count}h", frames[: count * 2])]
+                if self._postprocess:
+                    muestras_piper = process_jarvis_audio(muestras_piper, sr, profile=self._voice_profile)
+                return muestras_piper, int(sr)
+            except Exception as exc:
+                logger.warning("Error en Piper TTS (%s); usando fallback pyttsx3.", exc)
+            finally:
+                if wav_tmp.exists():
+                    try:
+                        os.remove(wav_tmp)
+                    except OSError:
+                        pass
+
+        return None
+
+    def _play_item(self, item: tuple[str, Any, int]) -> None:
+        kind, payload, sr = item
+        if kind == "pcm":
+            _play_audio_blocking(payload, sr)
+        else:
+            engine = self._ensure_pyttsx3()
+            engine.say(payload)
+            engine.runAndWait()
+
     def _speak_once(self, texto: str) -> None:
         if self._stop_event.is_set():
             return
         self._speaking_event.set()
         try:
-            if self._kokoro_ok:
-                try:
-                    kokoro = self._ensure_kokoro()
-                    muestras, sr = kokoro.create(
-                        texto,
-                        voice=self._kokoro_voice,
-                        speed=self._kokoro_speed,
-                        lang=self._kokoro_lang,
-                    )
-                    if self._stop_event.is_set():
-                        return
-                    if self._postprocess:
-                        muestras = process_jarvis_audio(muestras, int(sr), profile=self._voice_profile)
-                    _play_audio_blocking(muestras, int(sr))
-                    return
-                except Exception as exc:
-                    logger.warning("Error en Kokoro TTS (%s); usando fallback.", exc)
-
-            if self._piper_ok:
-                wav_tmp = Path(tempfile.gettempdir()) / f"jasper_tts_{uuid.uuid4().hex[:10]}.wav"
-                try:
-                    piper_path = Path(self._piper_bin)
-                    piper_cwd = str(piper_path.resolve().parent) if piper_path.is_file() else None
-                    proc = subprocess.run(
-                        self._build_piper_cmd(wav_tmp),
-                        input=texto.encode("utf-8"),
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE,
-                        cwd=piper_cwd,
-                        check=False,
-                        shell=False,
-                        timeout=25,
-                    )
-                    if proc.returncode != 0:
-                        err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
-                        raise RuntimeError(err_msg or f"exit {proc.returncode}")
-                    if self._stop_event.is_set():
-                        return
-                    if not wav_tmp.is_file() or wav_tmp.stat().st_size <= 44:
-                        raise RuntimeError("Piper generó un archivo WAV vacío o inválido.")
-                    with wave.open(str(wav_tmp), "rb") as wf:
-                        sr = wf.getframerate()
-                        nframes = wf.getnframes()
-                        frames = wf.readframes(nframes)
-                    try:
-                        import numpy as np  # type: ignore
-
-                        muestras_piper: Any = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-                    except ImportError:
-                        count = len(frames) // 2
-                        muestras_piper = [val / 32768.0 for val in struct.unpack(f"<{count}h", frames[: count * 2])]
-                    if self._postprocess:
-                        muestras_piper = process_jarvis_audio(muestras_piper, sr, profile=self._voice_profile)
-                    _play_audio_blocking(muestras_piper, sr)
-                    return
-                except Exception as exc:
-                    logger.warning("Error en Piper TTS (%s); usando fallback pyttsx3.", exc)
-                finally:
-                    if wav_tmp.exists():
-                        try:
-                            os.remove(wav_tmp)
-                        except OSError:
-                            pass
-
+            synthesized = self._synthesize_audio(texto)
             if self._stop_event.is_set():
                 return
-            engine = self._ensure_pyttsx3()
-            engine.say(texto)
-            engine.runAndWait()
+            item: tuple[str, Any, int] = (
+                ("pcm", synthesized[0], synthesized[1])
+                if synthesized is not None
+                else ("pyttsx3", texto, 0)
+            )
+            self._play_item(item)
         except Exception as exc:
             logger.warning("Error en síntesis TTS: %s", exc)
         finally:
@@ -580,22 +727,67 @@ class SpeechQueue:
 
     def _worker(self) -> None:
         while True:
-            item = self._queue.get()
+            texto = self._queue.get()
+            if texto is None:
+                return
+            if self._stop_event.is_set():
+                self._decrement_pending()
+                continue
+            try:
+                synthesized = self._synthesize_audio(texto)
+            except Exception as exc:
+                logger.warning("Error sintetizando audio TTS: %s", exc)
+                synthesized = None
+            if self._stop_event.is_set():
+                self._decrement_pending()
+                continue
+            item: tuple[str, Any, int] = (
+                ("pcm", synthesized[0], int(synthesized[1]))
+                if synthesized is not None
+                else ("pyttsx3", texto, 0)
+            )
+            while True:
+                if self._stop_event.is_set():
+                    self._decrement_pending()
+                    break
+                try:
+                    self._play_queue.put(item, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+
+    def _play_worker(self) -> None:
+        while True:
+            item = self._play_queue.get()
             if item is None:
                 return
             try:
-                self._speak_once(item)
+                if not self._stop_event.is_set():
+                    self._speaking_event.set()
+                    try:
+                        self._play_item(item)
+                        if not self._stop_event.is_set() and not self._play_queue.empty():
+                            time.sleep(0.12)
+                    except Exception as exc:
+                        logger.warning("Error en reproducción TTS: %s", exc)
+                    finally:
+                        self._speaking_event.clear()
             finally:
-                with self._state_lock:
-                    self._pending_items = max(0, self._pending_items - 1)
-                    if self._pending_items == 0:
-                        self._idle_event.set()
+                self._decrement_pending()
 
     def close(self) -> None:
         self.interrupt()
         if self._started:
             self._queue.put(None)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                try:
+                    self._play_queue.put(None, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
             self._thread.join(timeout=2)
+            self._play_thread.join(timeout=2)
 
 
 class VoiceInterface:
@@ -737,3 +929,133 @@ class VoiceInterface:
 
     def cerrar(self) -> None:
         self._tts.close()
+
+
+_DEFAULT_AUDITION_TEXT = (
+    "Sistemas nominales, Arturo. Revisé tu correo y tu agenda: todo está en orden. ¿En qué te ayudo?"
+)
+
+
+def run_voice_audition(text: str = _DEFAULT_AUDITION_TEXT) -> None:
+    """Reproduce presets curados de voz (Kokoro-82M blends o Piper) e imprime las líneas exactas para .env."""
+    logging.basicConfig(level=logging.WARNING)
+    sample_text = (text or _DEFAULT_AUDITION_TEXT).strip()
+    kokoro_ready = (
+        bool(CONFIG.kokoro_model_path)
+        and bool(CONFIG.kokoro_voices_path)
+        and Path(CONFIG.kokoro_model_path).is_file()
+        and Path(CONFIG.kokoro_voices_path).is_file()
+        and importlib.util.find_spec("kokoro_onnx") is not None
+    )
+
+    if kokoro_ready:
+        presets: list[tuple[str, dict[str, Any]]] = [
+            (
+                "1) Español masculino limpio",
+                {"voice": "em_alex", "speed": 0.98, "profile": "natural"},
+            ),
+            (
+                "2) Español + timbre cálido británico estilo J.A.R.V.I.S.",
+                {"voice": "em_alex:0.72,bm_george:0.28", "speed": 0.97, "profile": "natural"},
+            ),
+            (
+                "3) Español masculino más grave y sereno",
+                {"voice": "em_alex:0.75,em_santa:0.25", "speed": 0.98, "profile": "natural"},
+            ),
+            (
+                "4) Mezcla J.A.R.V.I.S. con aire sutil de estudio",
+                {"voice": "em_alex:0.72,bm_george:0.28", "speed": 0.97, "profile": "jarvis"},
+            ),
+        ]
+        print(f"Audición de voz con Kokoro-82M ({Path(CONFIG.kokoro_model_path).name})\n")
+        for label, cfg in presets:
+            print(f"=== {label} ===")
+            print(
+                f"  KOKORO_VOICE={cfg['voice']}\n"
+                f"  KOKORO_SPEED={cfg['speed']}\n"
+                f"  JASPER_VOICE_PROFILE={cfg['profile']}"
+            )
+            sq = SpeechQueue(
+                postprocess=True,
+                voice_profile=cfg["profile"],
+                earcons=False,
+                kokoro_model_path=CONFIG.kokoro_model_path,
+                kokoro_voices_path=CONFIG.kokoro_voices_path,
+                kokoro_voice=cfg["voice"],
+                kokoro_lang=CONFIG.kokoro_lang,
+                kokoro_speed=cfg["speed"],
+            )
+            try:
+                sq.enqueue(sample_text)
+                sq.wait_idle(timeout=45.0)
+            finally:
+                sq.close()
+            time.sleep(0.35)
+        print("\nCopia las líneas de tu preset favorito en jasper_local\\.env.")
+        return
+
+    piper_ready = (
+        bool(CONFIG.piper_voice_model)
+        and Path(CONFIG.piper_voice_model).is_file()
+        and Path(f"{CONFIG.piper_voice_model}.json").is_file()
+        and (Path(CONFIG.piper_bin).is_file() or shutil.which(CONFIG.piper_bin) is not None)
+    )
+    if piper_ready:
+        piper_presets: list[tuple[str, dict[str, Any]]] = [
+            (
+                "1) Piper natural (cadencia equilibrada)",
+                {"profile": "natural", "length": 1.06, "noise": 0.55},
+            ),
+            (
+                "2) Piper natural (más pausado y suave)",
+                {"profile": "natural", "length": 1.10, "noise": 0.50},
+            ),
+            (
+                "3) Piper estilo J.A.R.V.I.S. (aire sutil de estudio)",
+                {"profile": "jarvis", "length": 1.06, "noise": 0.55},
+            ),
+        ]
+        print(f"Audición de voz con Piper ({Path(CONFIG.piper_voice_model).name})\n")
+        for label, cfg in piper_presets:
+            print(f"=== {label} ===")
+            print(
+                f"  JASPER_VOICE_PROFILE={cfg['profile']}\n"
+                f"  PIPER_LENGTH_SCALE={cfg['length']}\n"
+                f"  PIPER_NOISE_SCALE={cfg['noise']}"
+            )
+            sq = SpeechQueue(
+                piper_bin=CONFIG.piper_bin,
+                piper_voice_model=CONFIG.piper_voice_model,
+                postprocess=True,
+                voice_profile=cfg["profile"],
+                earcons=False,
+                piper_length_scale=cfg["length"],
+                piper_noise_scale=cfg["noise"],
+                piper_noise_w=CONFIG.piper_noise_w,
+                piper_sentence_silence=CONFIG.piper_sentence_silence,
+                piper_speaker=CONFIG.piper_speaker,
+            )
+            try:
+                sq.enqueue(sample_text)
+                sq.wait_idle(timeout=45.0)
+            finally:
+                sq.close()
+            time.sleep(0.35)
+        print("\nCopia las líneas de tu preset favorito en jasper_local\\.env.")
+        return
+
+    print(
+        "No se encontró Kokoro-82M ni Piper configurado.\n"
+        "Define KOKORO_MODEL_PATH y KOKORO_VOICES_PATH (recomendado) o PIPER_VOICE_MODEL en jasper_local\\.env."
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Utilidades del módulo de voz local de J.A.S.P.E.R.")
+    parser.add_argument("--probar", action="store_true", help="Reproduce presets de voz para comparar en vivo.")
+    parser.add_argument("--texto", type=str, default=_DEFAULT_AUDITION_TEXT, help="Frase de prueba opcional.")
+    args = parser.parse_args()
+    if args.probar:
+        run_voice_audition(args.texto)
+    else:
+        parser.print_help()
