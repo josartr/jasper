@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from tools.engineering_tools import register_engineering_tools
+from tools.life_tools import register_life_tools
 from tools.memory_tools import register_memory_tools
 from tools.registry import ToolContext, ToolRegistry, ToolSpec
 from tools.system_tools import register_system_tools
@@ -17,6 +18,7 @@ def build_default_registry(workspace_root: Path) -> ToolRegistry:
     register_workspace_tools(registry, workspace_root)
     register_engineering_tools(registry, workspace_root)
     register_memory_tools(registry)
+    register_life_tools(registry)
     return registry
 
 

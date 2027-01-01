@@ -14,16 +14,17 @@ jasper_local/
 │   ├── brain.py                 # Motor agéntico único, warm-up, auto-corrección y episodios automáticos
 │   ├── llm_client.py            # Cliente HTTP stdlib OpenAI-compatible (SSE, tools, visión, <think>)
 │   ├── llama_runtime.py         # LlamaServerManager: autodescubrimiento GGUF/mmproj y ciclo de vida
-│   ├── memory.py                # SQLite WAL (SCHEMA_VERSION=3): sesiones, FTS5, workspace_chunks_fts, auditoría
+│   ├── memory.py                # SQLite WAL (SCHEMA_VERSION=4): sesiones, FTS5, tasks, calendar_events, RAG, auditoría
 │   ├── policy.py                # PolicyEngine y ConfirmationGate desacoplados
 │   ├── events.py                # EventBus thread-safe (sync + asyncio)
 │   └── logging_utils.py         # Logging estructurado y TurnMetrics
 ├── tools/
-│   ├── registry.py              # ToolSpec y ToolRegistry (20 herramientas + selección smart/all compacta)
+│   ├── registry.py              # ToolSpec y ToolRegistry (24 herramientas + selección smart/all compacta)
 │   ├── workspace_tools.py       # Confinamiento, parcheo, búsqueda, consultar_proyecto (RAG FTS5), Docker sandbox
 │   ├── system_tools.py          # Telemetría multiplataforma, procesos, diagnostico_red, GUI [0..1000]
 │   ├── engineering_tools.py     # Git + comandos con allowlist (shell=False)
 │   ├── memory_tools.py          # Memoria semántica y recordatorios relativos (en_minutos / ISO UTC)
+│   ├── life_tools.py            # Correo IMAP/SMTP, tareas, agenda/.ics y Home Assistant LAN (stdlib)
 │   └── mcp_client.py            # Cliente MCP JSON-RPC 2.0 sobre stdio
 ├── daemon/
 │   └── proactive.py             # Vigilancia CPU/RAM/disco, recordatorios y log watcher
@@ -36,16 +37,16 @@ jasper_local/
 ├── training/
 │   ├── prompt_format.py         # ChatML + <tools> + render_runtime_config()
 │   ├── pii_redactor.py          # Redacción automática de secretos/PII
-│   ├── seed_data/               # Paquete modular (agent_scenarios, safety_and_reasoning, dpo_pairs)
-│   ├── generate_synthetic_dataset.py # Validación estricta (20/20 tools, args, 0 muletillas, 0 duplicados)
-│   ├── seed_dataset.jsonl       # 527 ejemplos SFT únicos (318 tool_calls, 209 replay/seguridad/voz)
-│   ├── dpo_seed.jsonl           # 100 pares DPO contrastivos únicos
+│   ├── seed_data/               # Paquete modular (agent_scenarios, safety_and_reasoning, life_scenarios, dpo_pairs)
+│   ├── generate_synthetic_dataset.py # Validación estricta (24/24 tools, args, 0 muletillas, 0 duplicados)
+│   ├── seed_dataset.jsonl       # 631 ejemplos SFT únicos (400 tool_calls, 231 replay/seguridad/voz)
+│   ├── dpo_seed.jsonl           # 120 pares DPO contrastivos únicos
 │   ├── dataset_builder.py       # Split estratificado train/val + DPO dedup/filtro + vision + --review
 │   ├── train_qlora.py           # rsLoRA, presets auto/t4/l4/a100, --model-size 8b|4b, Drive backup
 │   ├── jasper_qlora_colab.ipynb # Notebook Google Colab v2 sin Ollama
 │   ├── evaluate_model.py        # Benchmark automático v3 sobre llama-server (warm-up, smart, by_category)
-│   └── evaluation_cases.jsonl   # 30 casos regresivos
-└── tests/                       # Suite unittest completa (runtime llama.cpp, core, daemon, API, training)
+│   └── evaluation_cases.jsonl   # 38 casos regresivos
+└── tests/                       # Suite unittest completa (runtime llama.cpp, life/home, core, daemon, API, training)
 ```
 
 ## Comandos principales

@@ -14,19 +14,24 @@
   - Selección inteligente y compacta de herramientas (`JASPER_TOOL_SELECTION=smart`).
   - Warm-up automático al arrancar (`JASPER_WARMUP_ON_START=true`).
   - Razonamiento interno desactivado por defecto en CPU (`JASPER_THINK=false`) y activable bajo demanda con `/profundo` (CLI) o `think: true` (API/WebSocket).
-- **Autonomía real estilo J.A.R.V.I.S. (20 herramientas nativas):**
+- **Autonomía real estilo J.A.R.V.I.S. (24 herramientas nativas):**
   - Conciencia temporal/SO/workspace en runtime (`build_system_prompt()`).
   - Recordatorios relativos (`en_minutos`) y validación ISO-8601 UTC (`gestionar_recordatorio`).
   - RAG local incremental sobre `workspace/` con **SQLite FTS5** (`consultar_proyecto`).
   - Diagnóstico de red/puertos sin shell (`diagnostico_red`).
+  - **Asistente diario y hogar (`tools/life_tools.py`, 100% stdlib):**
+    - `gestionar_correo`: lectura IMAP (resumen de pendientes por señales, búsqueda y lectura con protección anti-*prompt injection*) y envío SMTP con confirmación obligatoria.
+    - `gestionar_tareas`: listas locales (`hogar`, `compras`, `trabajo`, `personal`) en SQLite con prioridad y fecha límite.
+    - `gestionar_agenda`: resumen del día (SQLite + `.ics` local opcional + recordatorios + tareas), próximos eventos y CRUD.
+    - `controlar_hogar`: Home Assistant REST en LAN privada (`localhost`/`.local`/IP privada); `lock`, `alarm_control_panel` y `cover` siempre exigen confirmación explícita.
   - Auto-corrección ante errores recuperables y memoria episódica automática en turnos multi-herramienta.
-- **Memoria jerárquica de 3 niveles (SQLite WAL, `SCHEMA_VERSION = 3`):** sesiones compactadas, hechos semánticos FTS5 + embeddings opcionales (`/v1/embeddings`), `workspace_chunks_fts`, episodios, auditoría inmutable, recordatorios y alertas proactivas.
-- **Seguridad defense-in-depth:** `PolicyEngine` con confirmaciones TTL por sesión, confinamiento permanente a `workspace/`, exclusión estricta de `.env`/secretos, sandbox **Docker** opcional para `ejecutar_python`, y lista blanca `shell=False` para `ejecutar_comando`.
-- **Pipeline QLoRA + rsLoRA + DPO v2 (Google Colab T4/L4/A100):**
-  - `training/seed_data/` + `training/seed_dataset.jsonl` (**527 ejemplos SFT**, 318 con `tool_calls`, 209 de replay/seguridad/voz, cobertura **20/20** herramientas) + `training/dpo_seed.jsonl` (**100 pares contrastivos**).
+- **Memoria jerárquica de 3 niveles (SQLite WAL, `SCHEMA_VERSION = 4`):** sesiones compactadas, hechos semánticos FTS5 + embeddings opcionales (`/v1/embeddings`), `workspace_chunks_fts`, `tasks`, `calendar_events`, episodios, auditoría inmutable, recordatorios y alertas proactivas.
+- **Seguridad defense-in-depth:** `PolicyEngine` con confirmaciones TTL por sesión, confinamiento permanente a `workspace/`, exclusión estricta de `.env`/secretos, sandbox **Docker** opcional para `ejecutar_python`, lista blanca `shell=False` para `ejecutar_comando`, y validación LAN para domótica.
+- **Pipeline QLoRA + rsLoRA + DPO v2.1 (Google Colab T4/L4/A100):**
+  - `training/seed_data/` + `training/seed_dataset.jsonl` (**631 ejemplos SFT**, 400 con `tool_calls`, 231 de replay/seguridad/voz, cobertura **24/24** herramientas) + `training/dpo_seed.jsonl` (**120 pares contrastivos**).
   - `training/train_qlora.py`: `rsLoRA`, presets `auto|t4|l4|a100`, `--model-size 8b|4b`, exportación GGUF + `mmproj` + `runtime_config.json` y respaldo automático en Google Drive (`--copy-to-drive-dir`).
   - `training/jasper_qlora_colab.ipynb`: notebook v2 con celda única de configuración.
-  - `training/evaluate_model.py`: benchmark v3 sobre `llama-server` con warm-up automático, `smart` tools, `by_category` y **30 casos regresivos** (`evaluation_cases.jsonl`).
+  - `training/evaluate_model.py`: benchmark v3 sobre `llama-server` con warm-up automático, `smart` tools, `by_category` y **38 casos regresivos** (`evaluation_cases.jsonl`).
 
 ---
 
@@ -83,7 +88,7 @@ Abre [http://localhost:3000](http://localhost:3000).
 2. Ajusta `MODEL_SIZE` (`"8b"` o `"4b"`), deja `GPU_PRESET = "auto"`, `QUANT = "q4_k_m"` y `SAVE_TO_DRIVE = True`.
 3. Ejecuta las celdas 1 a 7 en orden.
 4. Descarga los `.gguf` (`modelo` + `mmproj-*`) desde Google Drive a `jasper_local/models/`.
-5. Evalúa el modelo único con los 30 casos regresivos (con `llama-server` activo):
+5. Evalúa el modelo único con los 38 casos regresivos (con `llama-server` activo):
    ```powershell
    cd jasper_local
    python training/evaluate_model.py --model jasper-qwen3-vl

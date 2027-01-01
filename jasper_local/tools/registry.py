@@ -65,6 +65,32 @@ _TOOL_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         ),
         ("capturar_pantalla", "accion_gui"),
     ),
+    (
+        (
+            "correo", "correos", "email", "emails", "mail", "mails", "bandeja", "inbox",
+            "gmail", "outlook", "factura", "facturas", "boleta", "remitente", "asunto",
+            "envia", "enviar", "leidos", "buzon",
+        ),
+        ("gestionar_correo",),
+    ),
+    (
+        (
+            "tarea", "tareas", "lista", "listas", "compras", "supermercado", "pendiente",
+            "pendientes", "agenda", "calendario", "evento", "eventos", "reunion",
+            "reuniones", "cita", "citas", "hoy", "semana", "manana", "horario", "dia", "rutina",
+        ),
+        ("gestionar_tareas", "gestionar_agenda", "gestionar_recordatorio"),
+    ),
+    (
+        (
+            "hogar", "casa", "luz", "luces", "lampara", "enchufe", "termostato", "clima",
+            "calefaccion", "aire", "ventilador", "persiana", "cerradura", "alarma", "escena",
+            "domotica", "dispositivo", "dispositivos", "home", "assistant", "sensor",
+            "sensores", "temperatura", "encender", "enciende", "apagar", "apaga", "living",
+            "salon", "cocina", "dormitorio", "oficina", "puerta",
+        ),
+        ("controlar_hogar",),
+    ),
 )
 
 

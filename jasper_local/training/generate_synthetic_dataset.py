@@ -24,15 +24,20 @@ if str(BASE_DIR) not in sys.path:
 from training.dataset_builder import MULETILLAS_PROHIBIDAS
 from training.seed_data.agent_scenarios import build_agent_sft_examples
 from training.seed_data.dpo_pairs import build_dpo_pairs
+from training.seed_data.life_scenarios import build_life_dpo_pairs, build_life_sft_examples
 from training.seed_data.safety_and_reasoning import build_safety_and_reasoning_sft_examples
 
 
 def build_sft_seed() -> list[dict[str, Any]]:
-    return [*build_agent_sft_examples(), *build_safety_and_reasoning_sft_examples()]
+    return [
+        *build_agent_sft_examples(),
+        *build_safety_and_reasoning_sft_examples(),
+        *build_life_sft_examples(),
+    ]
 
 
 def build_dpo_seed() -> list[dict[str, Any]]:
-    return build_dpo_pairs()
+    return [*build_dpo_pairs(), *build_life_dpo_pairs()]
 
 
 def _fingerprint(item: dict[str, Any]) -> str:

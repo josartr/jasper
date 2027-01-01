@@ -51,7 +51,7 @@ class JasperMemory:
       3. Episodios, auditoría inmutable, recordatorios, alertas proactivas y RAG de workspace.
     """
 
-    SCHEMA_VERSION = 3
+    SCHEMA_VERSION = 4
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
@@ -309,6 +309,49 @@ class JasperMemory:
                     self._ws_fts_enabled = True
                 except sqlite3.OperationalError:
                     self._ws_fts_enabled = False
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id TEXT PRIMARY KEY,
+                    list_name TEXT NOT NULL DEFAULT 'general',
+                    title TEXT NOT NULL,
+                    priority TEXT NOT NULL DEFAULT 'media',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    due_date TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    completed_at TEXT
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_tasks_list_status
+                ON tasks(list_name, status)
+                """
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS calendar_events (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    start_at TEXT NOT NULL,
+                    end_at TEXT NOT NULL DEFAULT '',
+                    location TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'local',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_calendar_start
+                ON calendar_events(start_at)
+                """
+            )
 
             self._conn.execute(
                 """
@@ -1173,6 +1216,221 @@ class JasperMemory:
                         )
 
         return results[:limite]
+
+    # ------------------------------------------------------------------
+    # Tareas y listas del hogar / personales
+    # ------------------------------------------------------------------
+    def crear_tarea(
+        self,
+        title: str,
+        list_name: str = "general",
+        priority: str = "media",
+        due_date: str = "",
+        notes: str = "",
+    ) -> dict[str, Any]:
+        tid = str(uuid.uuid4())
+        now = _utc_now()
+        clean_list = (list_name or "general").strip().lower() or "general"
+        clean_prio = (priority or "media").strip().lower()
+        if clean_prio not in {"baja", "media", "alta"}:
+            clean_prio = "media"
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO tasks(id, list_name, title, priority, status, due_date, notes, created_at)
+                VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
+                """,
+                (tid, clean_list, title.strip(), clean_prio, (due_date or "").strip(), (notes or "").strip(), now),
+            )
+            row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+        return dict(row)
+
+    def listar_tareas(
+        self,
+        list_name: str = "",
+        status: str = "pending",
+        priority: str = "",
+        limite: int = 50,
+    ) -> list[dict[str, Any]]:
+        st_raw = (status or "").strip().lower()
+        status_map = {
+            "pendiente": "pending",
+            "pending": "pending",
+            "completada": "done",
+            "done": "done",
+            "completed": "done",
+        }
+        clauses: list[str] = []
+        params: list[Any] = []
+        if st_raw and st_raw not in {"todas", "all"}:
+            clauses.append("status = ?")
+            params.append(status_map.get(st_raw, st_raw))
+        clean_list = (list_name or "").strip().lower()
+        if clean_list:
+            clauses.append("list_name = ?")
+            params.append(clean_list)
+        clean_prio = (priority or "").strip().lower()
+        if clean_prio in {"baja", "media", "alta"}:
+            clauses.append("priority = ?")
+            params.append(clean_prio)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(200, int(limite or 50)))
+        params.append(lim)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM tasks
+                {where}
+                ORDER BY
+                    CASE status WHEN 'pending' THEN 0 ELSE 1 END ASC,
+                    CASE priority WHEN 'alta' THEN 0 WHEN 'media' THEN 1 ELSE 2 END ASC,
+                    CASE WHEN due_date = '' THEN 1 ELSE 0 END ASC,
+                    due_date ASC,
+                    created_at ASC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def completar_tarea(self, task_id: str = "", title_query: str = "") -> dict[str, Any] | None:
+        tid = (task_id or "").strip()
+        q = (title_query or "").strip().lower()
+        with self._lock, self._conn:
+            row = None
+            if tid:
+                row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+            elif q:
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE status = 'pending' AND LOWER(title) LIKE ?
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                    """,
+                    (f"%{q}%",),
+                ).fetchone()
+            if row is None:
+                return None
+            self._conn.execute(
+                """
+                UPDATE tasks SET status = 'done', completed_at = ?
+                WHERE id = ?
+                """,
+                (_utc_now(), row["id"]),
+            )
+            updated = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
+        return dict(updated) if updated is not None else None
+
+    def eliminar_tarea(self, task_id: str = "", title_query: str = "") -> bool:
+        tid = (task_id or "").strip()
+        q = (title_query or "").strip().lower()
+        with self._lock, self._conn:
+            if tid:
+                cur = self._conn.execute("DELETE FROM tasks WHERE id = ?", (tid,))
+                return cur.rowcount > 0
+            if q:
+                row = self._conn.execute(
+                    """
+                    SELECT id FROM tasks
+                    WHERE LOWER(title) LIKE ?
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                    """,
+                    (f"%{q}%",),
+                ).fetchone()
+                if row is None:
+                    return False
+                cur = self._conn.execute("DELETE FROM tasks WHERE id = ?", (row["id"],))
+                return cur.rowcount > 0
+        return False
+
+    # ------------------------------------------------------------------
+    # Agenda y eventos locales
+    # ------------------------------------------------------------------
+    def crear_evento(
+        self,
+        title: str,
+        start_at: str,
+        end_at: str = "",
+        location: str = "",
+        notes: str = "",
+        source: str = "local",
+    ) -> dict[str, Any]:
+        eid = str(uuid.uuid4())
+        now = _utc_now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO calendar_events(id, title, start_at, end_at, location, notes, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eid,
+                    title.strip(),
+                    start_at.strip(),
+                    (end_at or "").strip(),
+                    (location or "").strip(),
+                    (notes or "").strip(),
+                    (source or "local").strip() or "local",
+                    now,
+                ),
+            )
+            row = self._conn.execute("SELECT * FROM calendar_events WHERE id = ?", (eid,)).fetchone()
+        return dict(row)
+
+    def listar_eventos(
+        self,
+        start_iso: str = "",
+        end_iso: str = "",
+        limite: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if (start_iso or "").strip():
+            clauses.append("start_at >= ?")
+            params.append(start_iso.strip())
+        if (end_iso or "").strip():
+            clauses.append("start_at <= ?")
+            params.append(end_iso.strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(200, int(limite or 50)))
+        params.append(lim)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM calendar_events
+                {where}
+                ORDER BY start_at ASC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def eliminar_evento(self, event_id: str = "", title_query: str = "") -> bool:
+        eid = (event_id or "").strip()
+        q = (title_query or "").strip().lower()
+        with self._lock, self._conn:
+            if eid:
+                cur = self._conn.execute("DELETE FROM calendar_events WHERE id = ?", (eid,))
+                return cur.rowcount > 0
+            if q:
+                row = self._conn.execute(
+                    """
+                    SELECT id FROM calendar_events
+                    WHERE LOWER(title) LIKE ?
+                    ORDER BY start_at ASC
+                    LIMIT 1
+                    """,
+                    (f"%{q}%",),
+                ).fetchone()
+                if row is None:
+                    return False
+                cur = self._conn.execute("DELETE FROM calendar_events WHERE id = ?", (row["id"],))
+                return cur.rowcount > 0
+        return False
 
     def cerrar(self) -> None:
         with self._lock:
