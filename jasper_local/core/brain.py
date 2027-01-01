@@ -174,7 +174,7 @@ class JasperBrain:
         self,
         memory: JasperMemory,
         config: JasperConfig | None = None,
-        llm_client: LLMClient | None = None,
+        llm_client: Any | None = None,
         policy: PolicyEngine | None = None,
         registry: ToolRegistry | None = None,
         event_bus: EventBus | None = None,
@@ -185,12 +185,23 @@ class JasperBrain:
         self.memory = memory
         self.model = model or self.config.model
         self.session_id = session_id
-        self.client = llm_client or LLMClient(
-            base_url=self.config.llm_url,
-            timeout_sec=self.config.llm_timeout_sec,
-            allow_remote=self.config.allow_remote_llm,
-            api_key=self.config.llm_api_key,
-        )
+        if llm_client is not None:
+            self.client = llm_client
+        elif getattr(self.config, "llm_provider", "llamacpp") == "gemini":
+            from core.gemini_client import GeminiClient
+
+            self.client = GeminiClient(
+                api_key=self.config.gemini_api_key,
+                base_url=self.config.gemini_base_url,
+                timeout_sec=self.config.llm_timeout_sec,
+            )
+        else:
+            self.client = LLMClient(
+                base_url=self.config.llm_url,
+                timeout_sec=self.config.llm_timeout_sec,
+                allow_remote=self.config.allow_remote_llm,
+                api_key=self.config.llm_api_key,
+            )
         self.event_bus = event_bus or EventBus()
         self.policy = policy or PolicyEngine(audit_callback=self.memory.registrar_auditoria)
         self.registry = registry or build_default_registry(self.config.workspace_dir)
@@ -213,7 +224,19 @@ class JasperBrain:
         )
 
     def verificar_llm(self) -> bool:
-        """Verifica conexión con el servidor local llama.cpp (OpenAI-compatible) y modelo cargado."""
+        """Verifica conexión con el proveedor LLM activo (llama.cpp o Gemini API)."""
+        if getattr(self.config, "llm_provider", "llamacpp") == "gemini":
+            try:
+                if hasattr(self.client, "is_healthy") and self.client.is_healthy(timeout=8.0):
+                    return True
+                print(
+                    f"J.A.S.P.E.R.: No se pudo validar Gemini API para el modelo '{self.model}'. "
+                    "Verifica GEMINI_API_KEY en jasper_local/.env (https://aistudio.google.com/apikey)."
+                )
+                return False
+            except Exception as exc:
+                print(f"J.A.S.P.E.R.: Error conectando con Gemini API ({exc}).")
+                return False
         try:
             if hasattr(self.client, "is_healthy") and self.client.is_healthy(timeout=2.0):
                 if self.client.has_model(self.model):

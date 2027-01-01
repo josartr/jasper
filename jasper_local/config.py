@@ -111,6 +111,10 @@ def _resolve_path(raw_path: str) -> Path:
 class JasperConfig(BaseModel):
     """Configuración validada de J.A.S.P.E.R. v2 (100% local)."""
 
+    # Proveedor LLM ("llamacpp" local/remoto o "gemini" API nativa)
+    llm_provider: str = Field(default="llamacpp")
+    gemini_api_key: str = Field(default="")
+    gemini_base_url: str = Field(default="https://generativelanguage.googleapis.com/v1beta")
     # Modelo único local y servidor llama.cpp (OpenAI-compatible)
     model: str = Field(default="jasper-qwen3-vl")
     llm_url: str = Field(default="http://127.0.0.1:8080")
@@ -287,8 +291,32 @@ class JasperConfig(BaseModel):
             raise ValueError('JASPER_MODE debe ser "texto", "voz", "handsfree" o "web".')
         return cleaned
 
+    @field_validator("llm_provider")
+    @classmethod
+    def _validate_llm_provider(cls, value: str) -> str:
+        cleaned = (value or "llamacpp").strip().lower()
+        if cleaned not in {"llamacpp", "gemini"}:
+            raise ValueError('JASPER_LLM_PROVIDER debe ser "llamacpp" o "gemini".')
+        return cleaned
+
+    @field_validator("gemini_base_url")
+    @classmethod
+    def _validate_gemini_base_url(cls, value: str) -> str:
+        cleaned = (value or "https://generativelanguage.googleapis.com/v1beta").strip().rstrip("/")
+        parsed = urlsplit(cleaned)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError("JASPER_GEMINI_BASE_URL debe usar https:// y un host válido.")
+        return cleaned
+
     @model_validator(mode="after")
     def _validate_remote_llm_policy(self) -> "JasperConfig":
+        if self.llm_provider == "gemini":
+            if not (self.gemini_api_key or "").strip():
+                raise ValueError(
+                    "GEMINI_API_KEY (o JASPER_GEMINI_API_KEY) es obligatorio cuando JASPER_LLM_PROVIDER=gemini. "
+                    "Obtén una clave en https://aistudio.google.com/apikey."
+                )
+            return self
         parsed = urlsplit(self.llm_url)
         if parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
             if not self.allow_remote_llm:
@@ -313,8 +341,20 @@ class JasperConfig(BaseModel):
 
 def load_config() -> JasperConfig:
     """Construye JasperConfig leyendo las variables de entorno actuales."""
+    provider = (os.getenv("JASPER_LLM_PROVIDER", "llamacpp").strip().lower() or "llamacpp")
+    gemini_key = (os.getenv("JASPER_GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
+    raw_model = os.getenv("JASPER_MODEL", "").strip()
+    default_model = "gemini-2.5-flash" if provider == "gemini" else "jasper-qwen3-vl"
+    raw_tool_sel = os.getenv("JASPER_TOOL_SELECTION", "").strip()
+    default_tool_sel = "all" if provider == "gemini" else "smart"
     cfg = JasperConfig(
-        model=os.getenv("JASPER_MODEL", "jasper-qwen3-vl"),
+        llm_provider=provider,
+        gemini_api_key=gemini_key,
+        gemini_base_url=os.getenv(
+            "JASPER_GEMINI_BASE_URL",
+            "https://generativelanguage.googleapis.com/v1beta",
+        ).strip(),
+        model=raw_model or default_model,
         llm_url=os.getenv("JASPER_LLM_URL", "http://127.0.0.1:8080"),
         allow_remote_llm=_env_bool("JASPER_ALLOW_REMOTE_LLM", False),
         llm_api_key=os.getenv("JASPER_LLM_API_KEY", "").strip(),
@@ -336,7 +376,7 @@ def load_config() -> JasperConfig:
         presence_penalty=_env_float("JASPER_PRESENCE_PENALTY", 0.6),
         think_by_default=_env_bool("JASPER_THINK", False),
         warmup_on_start=_env_bool("JASPER_WARMUP_ON_START", True),
-        tool_selection_mode=os.getenv("JASPER_TOOL_SELECTION", "smart"),
+        tool_selection_mode=raw_tool_sel or default_tool_sel,
         max_images_in_history=_env_int("JASPER_MAX_IMAGES_IN_HISTORY", 2),
         max_history_messages=_env_int("JASPER_MAX_HISTORY_MESSAGES", 24),
         max_tool_rounds=_env_int("JASPER_MAX_TOOL_ROUNDS", 8),

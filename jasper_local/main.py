@@ -5,6 +5,7 @@ import argparse
 import sys
 
 from config import CONFIG
+from core.automations import run_automation_routine
 from core.brain import JasperBrain
 from core.events import AgentEvent, EventBus
 from core.llama_runtime import LlamaServerManager
@@ -19,6 +20,7 @@ from modules.voice import (
     split_complete_sentences,
 )
 from tools import build_default_registry
+from tools.automation_tools import register_automation_tools
 from tools.mcp_client import MCPClientManager
 
 
@@ -79,6 +81,17 @@ def _run_interactive(args: argparse.Namespace) -> int:
     registry = build_default_registry(CONFIG.workspace_dir)
     mcp_manager = MCPClientManager(CONFIG.mcp_config_path)
     mcp_count = mcp_manager.load_and_register(registry)
+
+    def _run_routine(routine: dict) -> dict:
+        return run_automation_routine(
+            routine,
+            config=CONFIG,
+            memory=memory,
+            registry=registry,
+            event_bus=event_bus,
+        )
+
+    register_automation_tools(registry, runner=_run_routine)
     runtime_mgr = LlamaServerManager(CONFIG)
 
     brain = JasperBrain(
@@ -90,7 +103,12 @@ def _run_interactive(args: argparse.Namespace) -> int:
         model=args.modelo,
         session_id=args.sesion,
     )
-    daemon = ProactiveDaemon(config=CONFIG, memory=memory, event_bus=event_bus)
+    daemon = ProactiveDaemon(
+        config=CONFIG,
+        memory=memory,
+        event_bus=event_bus,
+        automation_runner=_run_routine,
+    )
     voice: VoiceInterface | None = None
 
     def _on_proactive(event: AgentEvent) -> None:
@@ -117,7 +135,7 @@ def _run_interactive(args: argparse.Namespace) -> int:
         memory.cerrar()
         mcp_manager.shutdown()
         return 1
-    print(f"Motor local: {rt_msg}")
+    print(f"Motor LLM: {rt_msg}")
 
     if not brain.verificar_llm():
         runtime_mgr.stop()
@@ -138,10 +156,10 @@ def _run_interactive(args: argparse.Namespace) -> int:
     )
     print(
         f"{greeting}\n"
-        f"Modelo: {args.modelo} | Modo: {modo_actual} | Sesión: {args.sesion} | "
+        f"Proveedor: {CONFIG.llm_provider} | Modelo: {args.modelo} | Modo: {modo_actual} | Sesión: {args.sesion} | "
         f"Tools: {len(registry.names())} ({CONFIG.tool_selection_mode}, MCP: {mcp_count}) | "
         f"Think: {'on' if think_activo else 'off'} | Voz DSP: {CONFIG.voice_profile}\n"
-        "Comandos: /voz, /handsfree, /texto, /profundo, /estado, /memoria, /fijar <texto>, /presencia, /recordatorios, /tools, /limpiar, salir\n"
+        "Comandos: /voz, /handsfree, /texto, /profundo, /rutinas, /estado, /memoria, /fijar <texto>, /presencia, /recordatorios, /tools, /limpiar, salir\n"
         f"{tip_voz}"
     )
 
@@ -199,6 +217,24 @@ def _run_interactive(args: argparse.Namespace) -> int:
                         continue
                     turno_think = True
                     usando_voz = True
+                elif tecla == "/rutinas":
+                    rutinas = memory.listar_rutinas()
+                    print(f"\n[Rutinas: {len(rutinas)}]")
+                    for r in rutinas:
+                        estado = "ON" if r["enabled"] else "OFF"
+                        sched = f"{r['schedule_type']} {r['schedule_value']}".strip()
+                        print(f"  - [{estado}] {r['name']} ({sched}) · último: {r['last_status'] or 'nunca'}")
+                    continue
+                elif tecla.startswith("/rutinas ejecutar "):
+                    target = tecla[len("/rutinas ejecutar ") :].strip()
+                    routine = memory.obtener_rutina(target)
+                    if routine is None:
+                        print(f"J.A.S.P.E.R.: Rutina '{target}' no encontrada.")
+                    else:
+                        print(f"J.A.S.P.E.R.: Ejecutando rutina '{routine['name']}'...")
+                        res = _run_routine(routine)
+                        print(f"  [{res['status']}] {res['summary']}")
+                    continue
                 elif tecla:
                     entrada = tecla
                     usando_voz = True
@@ -242,6 +278,24 @@ def _run_interactive(args: argparse.Namespace) -> int:
                     if not entrada:
                         continue
                     turno_think = True
+                elif entrada == "/rutinas":
+                    rutinas = memory.listar_rutinas()
+                    print(f"\n[Rutinas: {len(rutinas)}]")
+                    for r in rutinas:
+                        estado = "ON" if r["enabled"] else "OFF"
+                        sched = f"{r['schedule_type']} {r['schedule_value']}".strip()
+                        print(f"  - [{estado}] {r['name']} ({sched}) · último: {r['last_status'] or 'nunca'}")
+                    continue
+                elif entrada.startswith("/rutinas ejecutar "):
+                    target = entrada[len("/rutinas ejecutar ") :].strip()
+                    routine = memory.obtener_rutina(target)
+                    if routine is None:
+                        print(f"J.A.S.P.E.R.: Rutina '{target}' no encontrada.")
+                    else:
+                        print(f"J.A.S.P.E.R.: Ejecutando rutina '{routine['name']}'...")
+                        res = _run_routine(routine)
+                        print(f"  [{res['status']}] {res['summary']}")
+                    continue
                 elif entrada.startswith("/fijar "):
                     texto_pin = entrada[len("/fijar ") :].strip()
                     if texto_pin:

@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from config import BASE_DIR, CONFIG, JasperConfig
+from core.automations import run_automation_routine
 from core.brain import JasperBrain
 from core.events import EventBus
 from core.llama_runtime import LlamaServerManager
@@ -24,6 +25,7 @@ from core.logging_utils import get_logger
 from core.memory import JasperMemory
 from daemon.proactive import ProactiveDaemon
 from tools import build_default_registry
+from tools.automation_tools import register_automation_tools
 from tools.mcp_client import MCPClientManager
 from tools.system_tools import collect_telemetry_snapshot
 from tools.workspace_tools import (
@@ -74,6 +76,14 @@ class ReminderRequest(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     due_at: str = Field(..., min_length=4, max_length=64)
     details: str = ""
+
+
+class AutomationCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    prompt: str = Field(..., min_length=1, max_length=4000)
+    schedule_type: str = "manual"
+    schedule_value: str = ""
+    enabled: bool = True
 
 
 class TrainingReviewRequest(BaseModel):
@@ -167,11 +177,37 @@ def create_app(
     if brain is None:
         registry = build_default_registry(cfg.workspace_dir)
         mcp_manager.load_and_register(registry)
+
+        def _run_routine(routine: dict[str, Any]) -> dict[str, Any]:
+            return run_automation_routine(
+                routine,
+                config=cfg,
+                memory=mem,
+                registry=registry,
+                event_bus=bus,
+            )
+
+        register_automation_tools(registry, runner=_run_routine)
         br = JasperBrain(memory=mem, config=cfg, registry=registry, event_bus=bus)
     else:
         br = brain
 
-    proactive = daemon or ProactiveDaemon(config=cfg, memory=mem, event_bus=bus)
+        def _run_routine(routine: dict[str, Any]) -> dict[str, Any]:
+            return run_automation_routine(
+                routine,
+                config=cfg,
+                memory=mem,
+                registry=br.registry,
+                event_bus=bus,
+                llm_client=br.client,
+            )
+
+    proactive = daemon or ProactiveDaemon(
+        config=cfg,
+        memory=mem,
+        event_bus=bus,
+        automation_runner=_run_routine,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -226,7 +262,7 @@ def create_app(
             raise HTTPException(status_code=401, detail="Token local de J.A.S.P.E.R. inválido o faltante.")
 
     # ------------------------------------------------------------------
-    # Salud, Motor LLM local (llama.cpp) y Telemetría
+    # Salud, Motor LLM local/remoto/Gemini y Telemetría
     # ------------------------------------------------------------------
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -240,6 +276,7 @@ def create_app(
         return {
             "status": "ok",
             "version": "2.0.0",
+            "llmProvider": cfg.llm_provider,
             "model": br.model,
             "llmOnline": llm_online,
             "llmUrl": cfg.llm_url,
@@ -537,6 +574,41 @@ def create_app(
             "evalCasesCount": len(eval_cases),
             "loggingEnabled": cfg.enable_training_logs,
         }
+
+    # ------------------------------------------------------------------
+    # Rutinas y automatizaciones persistentes
+    # ------------------------------------------------------------------
+    @app.get("/api/automations", dependencies=[Depends(_verify_token)])
+    def list_automations() -> dict[str, Any]:
+        return {"automations": mem.listar_rutinas()}
+
+    @app.post("/api/automations", dependencies=[Depends(_verify_token)])
+    def create_automation(req: AutomationCreateRequest) -> dict[str, Any]:
+        try:
+            routine = mem.crear_rutina(
+                name=req.name,
+                prompt=req.prompt,
+                schedule_type=req.schedule_type,
+                schedule_value=req.schedule_value,
+                enabled=req.enabled,
+            )
+            return {"automation": routine}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/automations/{routine_id}/run", dependencies=[Depends(_verify_token)])
+    def run_automation(routine_id: str) -> dict[str, Any]:
+        routine = mem.obtener_rutina(routine_id)
+        if routine is None:
+            raise HTTPException(status_code=404, detail=f"Rutina '{routine_id}' no encontrada.")
+        return _run_routine(routine)
+
+    @app.delete("/api/automations/{routine_id}", dependencies=[Depends(_verify_token)])
+    def delete_automation(routine_id: str) -> dict[str, Any]:
+        removed = mem.eliminar_rutina(routine_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Rutina '{routine_id}' no encontrada.")
+        return {"deleted": True, "id": routine_id}
 
     # ------------------------------------------------------------------
     # Explorador y descarga del paquete jasper_local/

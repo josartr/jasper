@@ -31,11 +31,13 @@ class ProactiveDaemon:
         memory: JasperMemory,
         event_bus: EventBus,
         telemetry_fn: Callable[[], dict[str, Any]] = collect_telemetry_snapshot,
+        automation_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self.config = config
         self.memory = memory
         self.event_bus = event_bus
         self._telemetry_fn = telemetry_fn
+        self._automation_runner = automation_runner
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._consecutive_hits: dict[str, int] = {}
@@ -193,6 +195,40 @@ class ProactiveDaemon:
                             )
                 except OSError:
                     continue
+
+        # 4) Rutinas de automatización programadas vencidas
+        if self._automation_runner is not None and hasattr(self.memory, "obtener_rutinas_pendientes"):
+            try:
+                for routine in self.memory.obtener_rutinas_pendientes():
+                    result = self._automation_runner(routine) or {}
+                    summary = str(result.get("summary") or "").strip()
+                    r_name = str(routine.get("name") or routine.get("id") or "rutina")
+                    status = str(result.get("status") or ("ok" if result.get("ok") else "error"))
+                    self.event_bus.publish(
+                        AgentEvent(
+                            type="automation_executed",
+                            session_id="global",
+                            payload={
+                                "id": routine.get("id"),
+                                "name": r_name,
+                                "status": status,
+                                "summary": summary,
+                            },
+                        )
+                    )
+                    sev = "warning" if status == "error" else "info"
+                    emitted.append(
+                        self._emit_alert(
+                            source="automation",
+                            severity=sev,
+                            message=f"[Rutina · {r_name}] {summary[:280]}",
+                            metric_key=f"automation:{routine.get('id')}",
+                            payload={"routine_id": routine.get("id"), "status": status},
+                            now_mono=ts,
+                        )
+                    )
+            except Exception as exc:
+                logger.warning("Error comprobando rutinas programadas: %s", exc)
 
         return emitted
 

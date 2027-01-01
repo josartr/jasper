@@ -76,7 +76,7 @@ class JasperMemory:
       3. Episodios indexados (episodes_fts), auditoría, recordatorios, tareas, agenda, alertas y RAG.
     """
 
-    SCHEMA_VERSION = 5
+    SCHEMA_VERSION = 6
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
@@ -439,6 +439,24 @@ class JasperMemory:
                 """
                 CREATE INDEX IF NOT EXISTS idx_calendar_start
                 ON calendar_events(start_at)
+                """
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS automations (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    prompt TEXT NOT NULL,
+                    schedule_type TEXT NOT NULL DEFAULT 'manual',
+                    schedule_value TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_run_at TEXT,
+                    last_status TEXT NOT NULL DEFAULT '',
+                    last_summary TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
                 """
             )
 
@@ -1750,6 +1768,203 @@ class JasperMemory:
                 cur = self._conn.execute("DELETE FROM calendar_events WHERE id = ?", (row["id"],))
                 return cur.rowcount > 0
         return False
+
+    # ------------------------------------------------------------------
+    # Rutinas y automatizaciones persistentes
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _validate_schedule(schedule_type: str, schedule_value: str) -> tuple[str, str]:
+        stype = (schedule_type or "manual").strip().lower()
+        sval = (schedule_value or "").strip()
+        if stype not in {"manual", "interval_min", "daily_hhmm"}:
+            raise ValueError("schedule_type debe ser 'manual', 'interval_min' o 'daily_hhmm'.")
+        if stype == "manual":
+            return stype, ""
+        if stype == "interval_min":
+            try:
+                mins = int(sval)
+            except ValueError as exc:
+                raise ValueError("interval_min requiere un número entero de minutos >= 1.") from exc
+            if mins < 1:
+                raise ValueError("interval_min requiere un número entero de minutos >= 1.")
+            return stype, str(mins)
+        match = re.match(r"^(\d{1,2}):(\d{2})$", sval)
+        if not match:
+            raise ValueError("daily_hhmm requiere formato HH:MM (ej. '08:00').")
+        hh, mm = int(match.group(1)), int(match.group(2))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            raise ValueError("daily_hhmm fuera de rango (00:00..23:59).")
+        return stype, f"{hh:02d}:{mm:02d}"
+
+    def crear_rutina(
+        self,
+        name: str,
+        prompt: str,
+        *,
+        schedule_type: str = "manual",
+        schedule_value: str = "",
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        clean_name = (name or "").strip()
+        clean_prompt = (prompt or "").strip()
+        if not clean_name:
+            raise ValueError("El nombre de la rutina no puede estar vacío.")
+        if not clean_prompt:
+            raise ValueError("El prompt de la rutina no puede estar vacío.")
+        stype, sval = self._validate_schedule(schedule_type, schedule_value)
+        now = _utc_now()
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT id FROM automations WHERE LOWER(name) = LOWER(?)",
+                (clean_name,),
+            ).fetchone()
+            if existing is not None:
+                rid = str(existing["id"])
+                self._conn.execute(
+                    """
+                    UPDATE automations
+                    SET name = ?, prompt = ?, schedule_type = ?, schedule_value = ?,
+                        enabled = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (clean_name, clean_prompt, stype, sval, 1 if enabled else 0, now, rid),
+                )
+            else:
+                rid = str(uuid.uuid4())
+                self._conn.execute(
+                    """
+                    INSERT INTO automations(
+                        id, name, prompt, schedule_type, schedule_value, enabled,
+                        last_run_at, last_status, last_summary, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, NULL, '', '', ?, ?)
+                    """,
+                    (rid, clean_name, clean_prompt, stype, sval, 1 if enabled else 0, now, now),
+                )
+            row = self._conn.execute("SELECT * FROM automations WHERE id = ?", (rid,)).fetchone()
+        out = dict(row)
+        out["enabled"] = bool(out["enabled"])
+        return out
+
+    def listar_rutinas(self, only_enabled: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM automations"
+        if only_enabled:
+            sql += " WHERE enabled = 1"
+        sql += " ORDER BY name ASC"
+        with self._lock:
+            rows = self._conn.execute(sql).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["enabled"] = bool(item["enabled"])
+            out.append(item)
+        return out
+
+    def obtener_rutina(self, routine_id_or_name: str) -> dict[str, Any] | None:
+        key = (routine_id_or_name or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM automations WHERE id = ? OR LOWER(name) = LOWER(?) LIMIT 1",
+                (key, key),
+            ).fetchone()
+            if row is None:
+                row = self._conn.execute(
+                    "SELECT * FROM automations WHERE LOWER(name) LIKE ? ORDER BY updated_at DESC LIMIT 1",
+                    (f"%{key.lower()}%",),
+                ).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["enabled"] = bool(item["enabled"])
+        return item
+
+    def actualizar_estado_rutina(self, routine_id_or_name: str, enabled: bool) -> dict[str, Any] | None:
+        item = self.obtener_rutina(routine_id_or_name)
+        if item is None:
+            return None
+        now = _utc_now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE automations SET enabled = ?, updated_at = ? WHERE id = ?",
+                (1 if enabled else 0, now, item["id"]),
+            )
+            row = self._conn.execute("SELECT * FROM automations WHERE id = ?", (item["id"],)).fetchone()
+        out = dict(row)
+        out["enabled"] = bool(out["enabled"])
+        return out
+
+    def eliminar_rutina(self, routine_id_or_name: str) -> bool:
+        item = self.obtener_rutina(routine_id_or_name)
+        if item is None:
+            return False
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM automations WHERE id = ?", (item["id"],))
+            return cur.rowcount > 0
+
+    def registrar_ejecucion_rutina(
+        self,
+        routine_id: str,
+        status: str,
+        summary: str,
+        run_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        ts = run_at or _utc_now()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                UPDATE automations
+                SET last_run_at = ?, last_status = ?, last_summary = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (ts, (status or "ok")[:40], (summary or "")[:2000], ts, routine_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute("SELECT * FROM automations WHERE id = ?", (routine_id,)).fetchone()
+        out = dict(row)
+        out["enabled"] = bool(out["enabled"])
+        return out
+
+    def obtener_rutinas_pendientes(self, now_dt: datetime | None = None) -> list[dict[str, Any]]:
+        """Devuelve rutinas habilitadas cuyo horario `interval_min` o `daily_hhmm` ya venció."""
+        now_local = (now_dt or datetime.now().astimezone())
+        if now_local.tzinfo is None:
+            now_local = now_local.replace(tzinfo=timezone.utc)
+        now_utc = now_local.astimezone(timezone.utc)
+
+        due: list[dict[str, Any]] = []
+        for routine in self.listar_rutinas(only_enabled=True):
+            stype = str(routine.get("schedule_type") or "manual").lower()
+            sval = str(routine.get("schedule_value") or "").strip()
+            last_raw = str(routine.get("last_run_at") or "").strip()
+            last_dt: datetime | None = None
+            if last_raw:
+                try:
+                    parsed = datetime.fromisoformat(last_raw.replace("Z", "+00:00"))
+                    last_dt = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    last_dt = None
+
+            if stype == "interval_min":
+                try:
+                    mins = max(1, int(sval))
+                except ValueError:
+                    continue
+                if last_dt is None or (now_utc - last_dt.astimezone(timezone.utc)).total_seconds() >= mins * 60:
+                    due.append(routine)
+            elif stype == "daily_hhmm":
+                match = re.match(r"^(\d{2}):(\d{2})$", sval)
+                if not match:
+                    continue
+                hh, mm = int(match.group(1)), int(match.group(2))
+                target_today = now_local.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                if now_local < target_today:
+                    continue
+                if last_dt is None or last_dt.astimezone(now_local.tzinfo).date() < now_local.date():
+                    due.append(routine)
+        return due
 
     def cerrar(self) -> None:
         with self._lock:
