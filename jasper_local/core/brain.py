@@ -265,6 +265,17 @@ class JasperBrain:
             include_runtime_context=False,
         )
         daily_ctx = format_daily_runtime_context(workspace_dir=self.config.workspace_dir)
+        capabilities = (
+            "## CAPACIDADES REALES ACTUALES\n"
+            "- Telemetría del equipo: CPU, RAM, disco, procesos, red, ventanas y programas.\n"
+            "- Código y archivos: gestión en workspace, búsqueda/análisis de código, sintaxis y Git.\n"
+            "- Memoria y seguimiento: memoria persistente de largo plazo y recordatorios.\n"
+            "- Correo electrónico (IMAP/SMTP): leer, buscar, guardar borradores y enviar con confirmación.\n"
+            "- Vida diaria: tareas, agenda local y calendarios `.ics`.\n"
+            "- Visión y hogar: análisis de capturas de pantalla, automatización GUI y domótica local (Home Assistant).\n"
+            "- Si te preguntan qué puedes hacer, resume estas capacidades reales en 5 a 7 viñetas breves; "
+            "jamás inventes versiones ficticias (como J.A.S.P.E.R.2+, 3+, 5+), ni comandos o herramientas inexistentes."
+        )
         execution_rule = (
             "## REGLA DE EJECUCIÓN REAL\n"
             "- Si la consulta requiere estado actual del sistema, correo, agenda/calendario, tareas, archivos o domótica, "
@@ -272,7 +283,7 @@ class JasperBrain:
             "(nunca escribas 'Procediendo a invocar...' ni 'En revisión vía IMAP...').\n"
             "- Nunca inventes métricas de CPU/RAM/disco ni afirmes que no hay eventos sin haber ejecutado la herramienta en este turno."
         )
-        return f"{base}\n\n{daily_ctx}\n\n{execution_rule}"
+        return f"{base}\n\n{daily_ctx}\n\n{capabilities}\n\n{execution_rule}"
 
     def _build_ephemeral_turn_context(self, user_query: str, voice_mode: bool) -> str:
         """Construye el bloque efímero del turno sin invalidar la caché KV del mensaje #0."""
@@ -501,6 +512,10 @@ class JasperBrain:
                         "num_ctx": self.config.num_ctx,
                         "num_predict": self.config.num_predict,
                         "temperature": self.config.temperature,
+                        "top_p": self.config.top_p,
+                        "top_k": self.config.top_k,
+                        "repeat_penalty": self.config.repeat_penalty,
+                        "presence_penalty": self.config.presence_penalty,
                     },
                     think=effective_think,
                 ):

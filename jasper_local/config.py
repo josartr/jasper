@@ -128,6 +128,10 @@ class JasperConfig(BaseModel):
     num_ctx: int = Field(default=8192, ge=512, le=131072)
     num_predict: int = Field(default=1024, ge=64, le=8192)
     temperature: float = Field(default=0.25, ge=0.0, le=2.0)
+    top_p: float = Field(default=0.85, ge=0.05, le=1.0)
+    top_k: int = Field(default=20, ge=0, le=200)
+    repeat_penalty: float = Field(default=1.15, ge=1.0, le=2.0)
+    presence_penalty: float = Field(default=0.6, ge=0.0, le=2.0)
     think_by_default: bool = Field(default=False)
     warmup_on_start: bool = Field(default=True)
 
@@ -326,6 +330,10 @@ def load_config() -> JasperConfig:
         num_ctx=_env_int("JASPER_NUM_CTX", 8192),
         num_predict=_env_int("JASPER_NUM_PREDICT", 1024),
         temperature=_env_float("JASPER_TEMPERATURE", 0.25),
+        top_p=_env_float("JASPER_TOP_P", 0.85),
+        top_k=_env_int("JASPER_TOP_K", 20),
+        repeat_penalty=_env_float("JASPER_REPEAT_PENALTY", 1.15),
+        presence_penalty=_env_float("JASPER_PRESENCE_PENALTY", 0.6),
         think_by_default=_env_bool("JASPER_THINK", False),
         warmup_on_start=_env_bool("JASPER_WARMUP_ON_START", True),
         tool_selection_mode=os.getenv("JASPER_TOOL_SELECTION", "smart"),

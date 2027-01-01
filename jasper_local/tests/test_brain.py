@@ -336,11 +336,15 @@ class BrainTests(unittest.TestCase):
                 sent_user_1 = [m for m in fake.calls[0]["messages"] if m.get("role") == "user"][-1]["content"]
 
                 self.assertIn("CONTEXTO OPERATIVO DEL DÍA", sys_1)
+                self.assertIn("CAPACIDADES REALES ACTUALES", sys_1)
                 self.assertIn("REGLA DE EJECUCIÓN REAL", sys_1)
                 self.assertTrue(sent_user_1.startswith("revisa mi calendario"))
                 self.assertNotIn("[MODO VOZ:", sent_user_1)
                 self.assertNotIn("ALERTAS PROACTIVAS ACTIVAS", sent_user_1)
                 self.assertNotIn("93.4%", sent_user_1)
+                opts = fake.calls[0]["options"]
+                for key in ("top_p", "top_k", "repeat_penalty", "presence_penalty"):
+                    self.assertIn(key, opts)
 
                 brain.procesar_turno("como estas", modo_voz=True)
                 sys_2 = brain.historial[0]["content"]

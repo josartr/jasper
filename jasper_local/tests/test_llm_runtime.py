@@ -108,6 +108,43 @@ class LLMRuntimeTests(unittest.TestCase):
         self.assertEqual(resp.prompt_eval_count, 88)
         self.assertEqual(resp.eval_count, 14)
 
+    def test_chat_stream_forwards_sampling_penalties(self) -> None:
+        captured: dict[str, object] = {}
+
+        def _fake_open(method, path, payload=None, timeout=None):
+            captured["method"] = method
+            captured["path"] = path
+            captured["payload"] = payload
+            return _FakeHTTPResponse(
+                [
+                    b'data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\n',
+                    b"data: [DONE]\n\n",
+                ]
+            )
+
+        cli = LLMClient(base_url="http://127.0.0.1:8080", max_retries=0)
+        with mock.patch.object(cli, "_open_json", side_effect=_fake_open):
+            cli.chat(
+                model="jasper-qwen3-vl",
+                messages=[{"role": "user", "content": "hola"}],
+                options={
+                    "temperature": 0.25,
+                    "top_p": 0.85,
+                    "top_k": 20,
+                    "repeat_penalty": 1.15,
+                    "presence_penalty": 0.6,
+                    "frequency_penalty": 0.2,
+                },
+                think=False,
+            )
+        payload = captured["payload"]
+        assert isinstance(payload, dict)
+        self.assertEqual(payload["top_p"], 0.85)
+        self.assertEqual(payload["top_k"], 20)
+        self.assertEqual(payload["repeat_penalty"], 1.15)
+        self.assertEqual(payload["presence_penalty"], 0.6)
+        self.assertEqual(payload["frequency_penalty"], 0.2)
+
     def test_parse_xml_tool_calls_fallback(self) -> None:
         raw = 'Revisando.\n<tool_call>\n{"name": "estado_sistema", "arguments": {"corto": true}}\n</tool_call>'
         cleaned, calls = _parse_xml_tool_calls(raw)

@@ -467,6 +467,16 @@ class LLMClient:
         }
         if "temperature" in opts and opts["temperature"] is not None:
             payload["temperature"] = float(opts["temperature"])
+        if "top_p" in opts and opts["top_p"] is not None:
+            payload["top_p"] = float(opts["top_p"])
+        if "top_k" in opts and opts["top_k"] is not None:
+            payload["top_k"] = int(opts["top_k"])
+        if "repeat_penalty" in opts and opts["repeat_penalty"] is not None:
+            payload["repeat_penalty"] = float(opts["repeat_penalty"])
+        if "presence_penalty" in opts and opts["presence_penalty"] is not None:
+            payload["presence_penalty"] = float(opts["presence_penalty"])
+        if "frequency_penalty" in opts and opts["frequency_penalty"] is not None:
+            payload["frequency_penalty"] = float(opts["frequency_penalty"])
         if "num_predict" in opts and opts["num_predict"] is not None:
             payload["max_tokens"] = int(opts["num_predict"])
         elif "max_tokens" in opts and opts["max_tokens"] is not None:
